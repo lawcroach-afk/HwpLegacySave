@@ -50,7 +50,8 @@ jobs:
         shell: pwsh
         run: |
           $dist = 'private/save-hook/dist/win-x64'
-          $smoke = Start-Process -FilePath "$dist/HwpSaveHook.exe" -ArgumentList '--smoke' -Wait -PassThru
+          $smoke = Start-Process -FilePath "$dist/HwpSaveHook.exe" -ArgumentList '--smoke' -PassThru
+          if (-not $smoke.WaitForExit(30000)) { $smoke.Kill(); throw "Smoke check timed out" }
           if ($smoke.ExitCode -ne 0) { throw "Smoke check failed ($($smoke.ExitCode))" }
           $zip = Join-Path $env:RUNNER_TEMP 'HwpSaveHook-win-x64.zip'
           Compress-Archive -Path "$dist/*" -DestinationPath $zip -CompressionLevel Optimal

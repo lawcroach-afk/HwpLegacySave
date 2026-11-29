@@ -8,7 +8,10 @@ using System.Text;
 namespace HwpSaveHook.Launcher;
 
 /// <summary>서명 검증을 통과한 업데이트 정보.</summary>
-public sealed record UpdateManifest(Version Version, string ArtifactUrl, string Sha256, long Size, DateTimeOffset ExpiresAt);
+public sealed record UpdateManifest(Version Version, string ArtifactUrl, string Sha256, long Size, DateTimeOffset ExpiresAt)
+{
+    internal string SignedJson { get; init; } = "";
+}
 
 /// <summary>검증은 통과했지만 현재 버전보다 새 버전이 아니다.</summary>
 public sealed class NoUpdateAvailableException(string message) : Exception(message);
@@ -85,7 +88,7 @@ public static class UpdateManifestVerifier
             throw new NoUpdateAvailableException("현재 버전이 최신입니다.");
         }
 
-        return new UpdateManifest(version, artifactUrl, sha256, size, expiresAt);
+        return new UpdateManifest(version, artifactUrl, sha256, size, expiresAt) { SignedJson = json };
     }
 
     /// <summary>1.2와 1.2.0.0을 같게 비교하도록 빠진 자리를 0으로 채운다.</summary>

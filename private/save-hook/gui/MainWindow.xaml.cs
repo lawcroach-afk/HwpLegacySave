@@ -1,11 +1,15 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Security;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
 using HwpSaveHook.Launcher;
 using Microsoft.Win32;
 
@@ -24,9 +28,18 @@ public partial class MainWindow : Window
     private IntegrationStatus _assocState;
     private CancellationTokenSource? _observation;
 
-    public MainWindow()
+    private readonly CancellationTokenSource _shutdown = new();
+    private bool _checkingUpdate;
+    private CancellationTokenSource? _cancellableOperation;
+    private bool _closeAfterOperation;
+
+    public MainWindow() : this(smoke: false) { }
+
+    internal MainWindow(bool smoke)
     {
         InitializeComponent();
+        if (smoke) return;
+        HwpPath.TextChanged += (_, _) => UpdateButtons();
         RefreshMode();
         RefreshIntegrationStatus();
         ModeSwitch.Checked += ModeChanged;
@@ -48,8 +61,8 @@ public partial class MainWindow : Window
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
-        await Scan(restoreSelection: true);
-        UpdateResult? previous = UpdateInstaller.ConsumeResult();
+        await Scan();
+        UpdateResult? previous = UpdateInstaller.ConsumeResult(AppDomain.CurrentDomain.BaseDirectory);
         if (previous is not null)
         {
             ActivityStatus.Text = previous.Status == "applied"
@@ -61,62 +74,142 @@ public partial class MainWindow : Window
     }
     private async void Scan_Click(object sender, RoutedEventArgs e) => await Scan();
 
-    private async void Browse_Click(object sender, RoutedEventArgs e)
+    private async void AutoPath_Click(object sender, RoutedEventArgs e) => await Scan(useAutomatic: true);
+
+    private async void ApplyPath_Click(object sender, RoutedEventArgs e) => await SelectPath(HwpPath.Text);
+
+    private async void HwpPath_KeyDown(object sender, KeyEventArgs e)
     {
-        var picker = new OpenFileDialog { Title = "한글 실행 파일 선택", Filter = "한글 실행 파일|Hwp.exe", CheckFileExists = true };
-        if (picker.ShowDialog(this) == true)
-        {
-            await Scan(picker.FileName);
-        }
+        if (e.Key != Key.Enter || _busy) return;
+        e.Handled = true;
+        await SelectPath(HwpPath.Text);
     }
 
-    private async Task Scan(string? selectedPath = null, bool restoreSelection = false)
+    private async void InstallationChoices_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_busy && InstallationChoices.SelectedItem is string path)
+            await SelectPath(path);
+    }
+
+    private async void Browse_Click(object sender, RoutedEventArgs e)
+    {
+        var picker = new OpenFileDialog
+        {
+            Title = "한글 실행 파일 또는 바로가기 선택",
+            Filter = "한글 실행 파일|Hwp.exe|바로가기|*.lnk",
+            DereferenceLinks = false,
+            CheckFileExists = true,
+            InitialDirectory = Path.GetDirectoryName(_plan?.HwpPath),
+        };
+        if (picker.ShowDialog(this) == true)
+            await SelectPath(picker.FileName);
+    }
+
+    private async void Folder_Click(object sender, RoutedEventArgs e)
+    {
+        using var picker = new System.Windows.Forms.FolderBrowserDialog
+        {
+            Description = "한글 설치 폴더를 선택하세요.",
+            SelectedPath = Path.GetDirectoryName(_plan?.HwpPath) ?? "",
+            ShowNewFolderButton = false,
+        };
+        if (picker.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+            await SelectPath(picker.SelectedPath);
+    }
+
+    private async Task SelectPath(string input)
     {
         await RunOperation(async () =>
         {
-            ActivityStatus.Text = "설치된 한글을 확인하는 중입니다.";
-            _plan = null;
-            _logPath = null;
-            LogButton.Visibility = Visibility.Collapsed;
-            VerifyButton.Visibility = Visibility.Collapsed;
-            HwpPath.Text = "";
-            BuildStatus.Text = "";
-            int others = 0;
-            var (plan, manual) = await HwpInstallations.InspectWithTimeoutAsync(token =>
+            ActivityStatus.Text = "지정한 경로를 확인하는 중입니다.";
+            var (matches, plan) = await HwpInstallations.InspectWithTimeoutAsync(token =>
             {
-                // 여러 버전이 설치된 PC에서 다른 설치본이 있음을 알린다.
-                others = Math.Max(0, HwpInstallations.FindAll(token).Count - 1);
-                string? path = restoreSelection ? ReadSelectedPath(token)
-                    : selectedPath is not null ? HwpInstallations.FindPreferred(selectedPath, token) : null;
-                bool isManual = path is not null;
-                if (path is null && selectedPath is null) path = HwpInstallations.FindPreferred(cancellationToken: token);
-                token.ThrowIfCancellationRequested();
-                return (path is null ? null : CreatePlan(path), isManual);
+                var paths = HwpInstallations.ResolveInput(input, token);
+                return (paths, paths.Count == 1 ? CreatePlan(paths[0]) : null);
             });
-            _plan = plan;
-            HwpPath.Text = _plan?.HwpPath ?? "";
-            string buildStatus = DescribeBuild(_plan);
-            BuildStatus.Text = _plan is null ? buildStatus : $"{(manual ? "직접 지정" : "자동 선택")} · {buildStatus}";
-            if (_plan is not null && others > 0)
+            if (plan is null)
             {
-                BuildStatus.Text += $"\n이 PC에서 한글 설치본 {others}개를 더 찾았습니다. 다른 버전을 쓰려면 찾아보기로 선택하세요.";
+                if (matches.Count > 1)
+                    ShowPaths(matches, selectedPath: null);
+                HwpPath.Text = matches.Count > 1 ? input : _plan?.HwpPath ?? input;
+                ActivityStatus.Text = matches.Count == 0
+                    ? "지정한 위치에서 실행 가능한 Hwp.exe를 찾지 못했습니다."
+                    : "이 위치에 한글이 여러 개 있습니다. 목록에서 사용할 실행 파일을 고르세요.";
+                return;
             }
-            ActivityStatus.Text = _plan is null
-                ? "찾아보기에서 설치 폴더의 Hwp.exe를 선택하세요."
-                : DescribeRunningHangul(await Task.Run(HangulProcesses.GetState))
-                  ?? "실행 중인 한글이 있으면 문서를 저장하고 종료한 뒤 이 창에서 열어 주세요.";
 
-            if (_plan is not null && selectedPath is not null)
+            SaveHookSettings.WriteSelectedPath(plan.HwpPath);
+            var previous = InstallationChoices.ItemsSource as string[] ?? [];
+            ShowPaths(previous, plan.HwpPath);
+            ShowPlan(plan, manual: true);
+            ActivityStatus.Text = "이 경로를 저장했습니다. 바로가기와 문서 더블클릭에도 사용합니다.";
+        });
+    }
+
+    private async Task Scan(bool useAutomatic = false)
+    {
+        await RunOperation(async () =>
+        {
+            ActivityStatus.Text = "설치된 한글을 탐색하는 중입니다.";
+            string? stored = useAutomatic ? null : SaveHookSettings.ReadSelectedPathRaw();
+            LaunchPlan? manual = stored is null ? null : await HwpInstallations.InspectWithTimeoutAsync(token =>
             {
-                SaveHookSettings.WriteSelectedPath(_plan.HwpPath);
-            }
-            else if (!restoreSelection && selectedPath is null)
+                string? path = HwpInstallations.TryValidateSavedPath(stored, token);
+                return path is null ? null : CreatePlan(path);
+            });
+            if (manual is not null) ShowPlan(manual, manual: true);
+
+            var (paths, plan) = await HwpInstallations.InspectWithTimeoutAsync(token =>
+            {
+                var found = HwpInstallations.FindAll(token);
+                string? automatic = manual is null
+                    ? HwpInstallations.ChoosePreferred(found, token) : null;
+                return (found, manual ?? (automatic is null ? null : CreatePlan(automatic)));
+            });
+            if (useAutomatic)
             {
                 SaveHookSettings.WriteSelectedPath(null);
             }
-            // 더블클릭·바로가기 실행이 전체 탐지 없이 바로 쓰도록 자동 선택 결과를 남긴다.
-            if (_plan is not null && !manual) SaveHookSettings.TryWriteDetectedPath(_plan.HwpPath);
+            ShowPaths(paths, plan?.HwpPath);
+            ShowPlan(plan, manual is not null);
+            if (stored is not null && manual is null)
+            {
+                ActivityStatus.Text = "저장한 경로를 찾지 못했습니다. 목록에서 다시 지정하거나 [자동 선택]을 누르세요.";
+                return;
+            }
+
+            if (manual is null) SaveHookSettings.TryWriteDetectedPath(plan?.HwpPath);
+            ActivityStatus.Text = plan is null
+                ? "한글 설치 폴더나 실행 파일을 직접 지정할 수 있습니다."
+                : DescribeRunningHangul(await Task.Run(HangulProcesses.GetState)) ?? "한글을 열 수 있습니다.";
         });
+    }
+
+    private void ShowPaths(IEnumerable<string> paths, string? selectedPath)
+    {
+        string[] choices = selectedPath is null
+            ? paths.ToArray()
+            : paths.Concat(new[] { selectedPath }).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        InstallationChoices.ItemsSource = choices;
+        InstallationChoices.SelectedItem = choices.FirstOrDefault(path =>
+            string.Equals(path, selectedPath, StringComparison.OrdinalIgnoreCase));
+        InstallationChoices.Visibility = choices.Length > 1 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void ShowPlan(LaunchPlan? plan, bool manual)
+    {
+        if (!string.Equals(_plan?.HwpPath, plan?.HwpPath, StringComparison.OrdinalIgnoreCase))
+        {
+            _observation?.Cancel();
+            _observation = null;
+            _logPath = null;
+            LogButton.Visibility = Visibility.Collapsed;
+            VerifyButton.Visibility = Visibility.Collapsed;
+        }
+        _plan = plan;
+        HwpPath.Text = plan?.HwpPath ?? "";
+        string status = DescribeBuild(plan);
+        BuildStatus.Text = plan is null ? status : $"{(manual ? "직접 지정" : "자동 선택")} · {status}";
     }
 
     private static string DescribeBuild(LaunchPlan? plan) => SaveHookLauncher.DescribePlan(plan);
@@ -129,29 +222,19 @@ public partial class MainWindow : Window
         RunningHangulState.SomeUnhooked =>
             "HWP 저장 모드 없이 실행된 한글이 있습니다(시작 메뉴·작업 표시줄 등으로 연 경우). " +
             "그 창에서 저장하면 HWPX로 바뀔 수 있으니 문서를 저장하고 한글을 모두 닫은 뒤 이 창에서 다시 여세요.",
+        RunningHangulState.Pending =>
+            "실행 중인 한글에서 HWP 저장 모드를 요청했습니다. 첫 저장 후 적용 여부를 확인할 수 있습니다.",
         RunningHangulState.Unknown =>
-            "실행 중인 한글이 있습니다. 문서를 저장하고 종료한 뒤 이 창에서 열어 주세요.",
+            "실행 중인 한글의 HWP 저장 모드를 확인할 수 없습니다. 문서를 저장하고 종료한 뒤 이 창에서 열어 주세요.",
         _ => null,
     };
 
     private static string FormatVersion(Version version) =>
         version.Build > 0 || version.Revision <= 0 ? version.ToString(3) : version.ToString();
 
-    private static string? ReadSelectedPath(CancellationToken token)
-    {
-        string? stored = SaveHookSettings.ReadSelectedPathRaw();
-        if (stored is null) return null;
-        try { return HwpInstallations.FindPreferred(stored, token); }
-        catch (Exception error) when (error is IOException or ArgumentException or UnauthorizedAccessException or SecurityException)
-        {
-            return null;
-        }
-    }
-
     private async void Launch_Click(object sender, RoutedEventArgs e)
     {
-        RefreshMode();
-        await Start(_useHook);
+        await Start(_useHook && _plan?.Hooked == true);
     }
 
     private void RefreshMode()
@@ -247,13 +330,19 @@ public partial class MainWindow : Window
         }
 
         // 시작 시 자동 확인은 다른 버튼을 잠그지 않는다(오프라인이면 요청 시한까지 걸릴 수 있다).
-        Func<Func<Task>, Task> run = userInitiated ? RunOperation : action => action();
-        await run(async () =>
+        if (_checkingUpdate)
         {
+            if (userInitiated) ActivityStatus.Text = "이미 새 버전을 확인하는 중입니다.";
+            return;
+        }
+        async Task Check(CancellationToken token)
+        {
+            _checkingUpdate = true;
             if (userInitiated) ActivityStatus.Text = "새 버전을 확인하는 중입니다.";
             try
             {
-                UpdateManifest? manifest = await Task.Run(() => UpdateInstaller.Check());
+                UpdateManifest? manifest = await Task.Run(() => UpdateInstaller.Check(token));
+                token.ThrowIfCancellationRequested();
                 _pendingUpdate = manifest;
                 UpdateButton.Content = manifest is null ? "업데이트 확인" : $"{FormatVersion(manifest.Version)} 설치";
                 if (!userInitiated && _busy) return; // 진행 중인 작업의 안내 문구를 덮지 않는다.
@@ -266,6 +355,7 @@ public partial class MainWindow : Window
                     ActivityStatus.Text = "현재 최신 버전입니다.";
                 }
             }
+            catch (OperationCanceledException) when (_shutdown.IsCancellationRequested) { }
             catch (ManifestExpiredException error) when (!userInitiated)
             {
                 // 만료는 설정 문제가 아니라 방치하면 구버전에 머무르므로 한 번만 알린다.
@@ -282,7 +372,11 @@ public partial class MainWindow : Window
             {
                 ActivityStatus.Text = $"업데이트 정보를 확인할 수 없습니다. {error.Message}";
             }
-        });
+            finally { _checkingUpdate = false; }
+        }
+
+        if (userInitiated) await RunCancellableOperation(Check);
+        else await Check(_shutdown.Token);
     }
 
     private async Task InstallUpdate(UpdateManifest manifest)
@@ -302,7 +396,7 @@ public partial class MainWindow : Window
         if (answer != MessageBoxResult.OK) return;
 
         bool launched = false;
-        await RunOperation(async () =>
+        await RunCancellableOperation(async token =>
         {
             if (SaveHookLauncher.IsHangulRunningInSession())
             {
@@ -310,8 +404,9 @@ public partial class MainWindow : Window
                 return;
             }
             ActivityStatus.Text = "새 버전을 내려받는 중입니다.";
-            string payload = await Task.Run(() => UpdateInstaller.Stage(manifest));
-            using Process helper = UpdateInstaller.LaunchHelper(payload, installDir, launcher, relaunch: true);
+            string work = await Task.Run(() => UpdateInstaller.Stage(manifest, token));
+            token.ThrowIfCancellationRequested();
+            using Process helper = UpdateInstaller.LaunchHelper(work, installDir, launcher, relaunch: true);
             launched = true;
         });
         if (launched) Application.Current.Shutdown();
@@ -534,10 +629,65 @@ public partial class MainWindow : Window
         };
     }
 
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        base.OnClosing(e);
+        if (_cancellableOperation is null) return;
+        e.Cancel = true;
+        _closeAfterOperation = true;
+        _cancellableOperation.Cancel();
+    }
+
     protected override void OnClosed(EventArgs e)
     {
         _observation?.Cancel();
+        _shutdown.Cancel();
         base.OnClosed(e);
+    }
+
+    private async void Export_Click(object sender, RoutedEventArgs e)
+    {
+        var source = new OpenFileDialog
+        {
+            Title = "내보낼 HWPX 문서 선택",
+            Filter = "한글 표준 문서|*.hwpx",
+            CheckFileExists = true,
+        };
+        if (source.ShowDialog(this) != true) return;
+
+        var destination = new SaveFileDialog
+        {
+            Title = "새 HWP 파일로 내보내기",
+            Filter = "한글 문서|*.hwp",
+            DefaultExt = ".hwp",
+            FileName = Path.GetFileNameWithoutExtension(source.FileName),
+            InitialDirectory = Path.GetDirectoryName(source.FileName),
+            OverwritePrompt = false,
+        };
+        if (destination.ShowDialog(this) != true) return;
+
+        await RunCancellableOperation(async token =>
+        {
+            ActivityStatus.Text = "HWP로 내보내는 중입니다. 한글에서 파일 접근을 물으면 허용하세요.";
+            string? version;
+            try
+            {
+                var worker = new ProcessStartInfo(WindowsIntegration.GetCurrentLauncherExecutablePath());
+                version = await HwpxExport.ExportAsync(source.FileName, destination.FileName, worker, token);
+            }
+            catch (HangulAlreadyRunningException)
+            {
+                ActivityStatus.Text = "열려 있는 문서를 저장하고 한글을 모두 닫은 뒤 내보내기를 다시 시도하세요.";
+                return;
+            }
+            catch (InvalidDataException error)
+            {
+                ActivityStatus.Text = error.Message;
+                return;
+            }
+            string engine = version is null ? "한글 오토메이션 버전을 확인할 수 없습니다." : $"한글 오토메이션 {version}";
+            ActivityStatus.Text = $"HWP 파일을 저장했습니다. {destination.FileName}\n{engine}";
+        });
     }
 
     private void Verify_Click(object sender, RoutedEventArgs e)
@@ -566,6 +716,29 @@ public partial class MainWindow : Window
         }
     }
 
+    private void CancelOperation_Click(object sender, RoutedEventArgs e) => _cancellableOperation?.Cancel();
+
+    private async Task RunCancellableOperation(Func<CancellationToken, Task> action)
+    {
+        await RunOperation(async () =>
+        {
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token);
+            _cancellableOperation = cancellation;
+            CancelOperationButton.Visibility = Visibility.Visible;
+            try { await action(cancellation.Token); }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+                if (!_shutdown.IsCancellationRequested) ActivityStatus.Text = "작업을 취소했습니다.";
+            }
+            finally
+            {
+                _cancellableOperation = null;
+                CancelOperationButton.Visibility = Visibility.Collapsed;
+                if (_closeAfterOperation) _ = Dispatcher.BeginInvoke(new Action(Close));
+            }
+        });
+    }
+
     private async Task RunOperation(Func<Task> action)
     {
         if (_busy) return;
@@ -579,10 +752,10 @@ public partial class MainWindow : Window
         }
         catch (TimeoutException)
         {
-            ActivityStatus.Text = "한글 설치 경로 확인이 지연됐습니다. 찾아보기에서 Hwp.exe를 직접 지정하거나 다시 찾으세요.";
+            ActivityStatus.Text = "한글 설치 경로 확인이 지연됐습니다. [파일 선택…]으로 Hwp.exe를 직접 지정하거나 [다시 찾기]를 누르세요.";
         }
         catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException
-                                      or Win32Exception or InvalidOperationException or SecurityException)
+                                      or Win32Exception or InvalidOperationException or NotSupportedException or SecurityException)
         {
             ActivityStatus.Text = error.Message;
         }
@@ -595,13 +768,21 @@ public partial class MainWindow : Window
 
     private void UpdateButtons()
     {
-        LaunchButton.IsEnabled = !_busy && _plan is not null && (!_useHook || _plan.Hooked);
+        LaunchButton.IsEnabled = !_busy && _plan is not null &&
+            string.Equals(HwpPath.Text, _plan.HwpPath, StringComparison.OrdinalIgnoreCase);
+        LaunchButton.Content = !_useHook || _plan?.Hooked == false ? "일반 모드로 열기" : "한글 열기";
         ModeSwitch.IsEnabled = !_busy;
         ScanButton.IsEnabled = !_busy;
         BrowseButton.IsEnabled = !_busy;
+        FolderButton.IsEnabled = !_busy;
+        AutoPathButton.IsEnabled = !_busy;
+        ApplyPathButton.IsEnabled = !_busy;
+        HwpPath.IsEnabled = !_busy;
+        InstallationChoices.IsEnabled = !_busy;
         ShortcutButton.IsEnabled = !_busy;
         AssocSwitch.IsEnabled = !_busy;
         CompatSwitch.IsEnabled = !_busy;
         UpdateButton.IsEnabled = !_busy;
+        ExportButton.IsEnabled = !_busy;
     }
 }

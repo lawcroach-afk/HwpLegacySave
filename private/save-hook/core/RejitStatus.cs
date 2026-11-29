@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
+using System.ComponentModel;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -90,6 +92,34 @@ public static class RejitLog
         return status;
     }
 
+    internal static RejitStatus ReadRunning(Process process, int token)
+    {
+        try
+        {
+            DateTime start = process.StartTime;
+            var files = new DirectoryInfo(Folder).EnumerateFiles("hwp-*.log")
+                .Where(file => file.LastWriteTime >= start.AddSeconds(-1))
+                .OrderByDescending(file => file.LastWriteTime).Take(MaxFiles);
+            foreach (FileInfo file in files)
+            {
+                try
+                {
+                    RejitStatus status = ReadStatusForStart(File.ReadLines(file.FullName), process.Id, token, start);
+                    if (status != RejitStatus.NotObserved) return status;
+                }
+                catch (IOException) { }
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+                                      InvalidOperationException or Win32Exception or System.Security.SecurityException) { }
+        return RejitStatus.NotObserved;
+    }
+
+    internal static RejitStatus ReadStatusForStart(IEnumerable<string> lines, int pid, int token, DateTime start) =>
+        ReadStatus(lines.Where(line => line.Length > 23 &&
+            DateTime.TryParseExact(line.Substring(0, 23), "yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture,
+                DateTimeStyles.None, out DateTime written) && written >= start.AddMilliseconds(-1)), pid, token);
+
     public static async Task<RejitStatus> WaitAsync(Process process, string log, bool waitForCompilation,
         TimeSpan? timeout, CancellationToken cancellationToken = default,
         int targetToken = SaveHookLauncher.DefaultTargetToken)
@@ -102,7 +132,7 @@ public static class RejitLog
             RejitStatus status = await Task.Run(() =>
             {
                 try { return ReadStatus(File.ReadAllLines(log), processId, targetToken); }
-                catch (IOException) { return RejitStatus.NotObserved; }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return RejitStatus.NotObserved; }
             }, cancellationToken).ConfigureAwait(false);
 
             if (status is RejitStatus.Applied or RejitStatus.Failed) return status;

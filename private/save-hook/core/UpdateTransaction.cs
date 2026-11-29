@@ -1,0 +1,211 @@
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security;
+using System.Text;
+using System.Threading;
+
+namespace HwpSaveHook.Launcher;
+
+internal static class UpdateTransaction
+{
+    private const string WorkName = ".hwpsavehook-update";
+    private const string OwnerName = "HwpSaveHook.update";
+    private const string JournalName = "journal";
+    private const string CommitName = "committed";
+
+    internal static FileStream Acquire(string directory) =>
+        OpenExclusive(Path.Combine(directory, WorkName + ".lock"), TimeSpan.FromSeconds(10));
+
+    internal static FileStream OpenExclusive(string path, TimeSpan timeout)
+    {
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException error) when ((error.HResult & 0xffff) == 32 && elapsed.Elapsed < timeout)
+            {
+                Thread.Sleep(100);
+            }
+        }
+    }
+
+    internal static bool HasPendingRecovery(string directory)
+    {
+        string work = Path.Combine(directory, WorkName);
+        return File.Exists(Path.Combine(work, JournalName)) && !File.Exists(Path.Combine(work, CommitName));
+    }
+
+    internal static UpdateResult Replace(string target, string version, Func<string, bool> smoke, Action<string> prepare)
+    {
+        string work = Path.Combine(target, WorkName);
+        try
+        {
+            if (Directory.Exists(work)) throw new IOException("이전 업데이트 작업 폴더를 확인하세요.");
+            Directory.CreateDirectory(work);
+            WriteDurable(Path.Combine(work, OwnerName), "1");
+            string incoming = Path.Combine(work, "incoming");
+            prepare(incoming);
+            string[] entries = Directory.GetFiles(incoming, "*", SearchOption.AllDirectories)
+                .Select(file => file.Substring(incoming.Length + 1))
+                .OrderBy(file => string.Equals(file, UpdateInstaller.RequiredFiles[0], StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            foreach (string relative in entries)
+            {
+                string destination = Resolve(target, relative);
+                if (File.Exists(destination))
+                    CopyDurable(destination, Path.Combine(work, "backup", relative));
+            }
+
+            WriteDurable(Path.Combine(work, JournalName + ".tmp"), string.Join("\n", entries));
+            Move(Path.Combine(work, JournalName + ".tmp"), Path.Combine(work, JournalName), replace: false);
+            foreach (string relative in entries)
+            {
+                string destination = Resolve(target, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                Move(Path.Combine(incoming, relative), destination,
+                    replace: File.Exists(Path.Combine(work, "backup", relative)));
+            }
+
+            if (!smoke(Path.Combine(target, UpdateInstaller.RequiredFiles[0])))
+                throw new InvalidOperationException("새 버전의 시작 검사에 실패했습니다.");
+
+            WriteDurable(Path.Combine(work, CommitName + ".tmp"), "1");
+            Move(Path.Combine(work, CommitName + ".tmp"), Path.Combine(work, CommitName), replace: false);
+            Retire(work);
+            return new UpdateResult("applied", version, null);
+        }
+        catch (Exception error) when (IsFileFailure(error) || error is InvalidOperationException or System.Xml.XmlException)
+        {
+            try
+            {
+                Recover(target);
+                return new UpdateResult("rolled-back", version, $"이전 설치를 유지했습니다. {error.Message}");
+            }
+            catch (Exception recovery) when (IsFileFailure(recovery))
+            {
+                return new UpdateResult("recovery-required", version,
+                    $"업데이트 실패. {error.Message}\n자동 복구 실패. {recovery.Message}\n복구 작업 폴더 {work}");
+            }
+        }
+    }
+
+    // 호출자가 설치 폴더 잠금을 보유한다. 백업은 롤백 도중 중단돼도 다음 시도에 그대로 남긴다.
+    internal static bool Recover(string target)
+    {
+        string work = Path.Combine(target, WorkName);
+        if (!Directory.Exists(work)) return false;
+        RejectReparsePoint(work);
+        if (!File.Exists(Path.Combine(work, OwnerName)))
+        {
+            if (Directory.EnumerateFileSystemEntries(work).Any())
+                throw new IOException($"업데이트 작업 폴더의 소유 표식을 찾을 수 없습니다. {work}");
+            Directory.Delete(work);
+            return false;
+        }
+
+        string journal = Path.Combine(work, JournalName);
+        bool rollback = File.Exists(journal) && !File.Exists(Path.Combine(work, CommitName));
+        if (rollback)
+        {
+            foreach (string relative in File.ReadAllLines(journal).Reverse())
+            {
+                string destination = Resolve(target, relative);
+                if (File.Exists(Path.Combine(work, "incoming", relative))) continue;
+                string backup = Path.Combine(work, "backup", relative);
+                if (File.Exists(backup))
+                {
+                    string restore = Path.Combine(work, "restore.tmp");
+                    File.Delete(restore);
+                    CopyDurable(backup, restore);
+                    Move(restore, destination, replace: true);
+                }
+                else
+                {
+                    File.Delete(destination);
+                }
+            }
+        }
+        Retire(work);
+        return rollback;
+    }
+
+    private static string Resolve(string target, string relative)
+    {
+        string[] parts = relative.Split(Path.DirectorySeparatorChar);
+        if (parts.Any(part => part.Length == 0 || part is "." or ".." ||
+                              part.EndsWith(".", StringComparison.Ordinal) || part.EndsWith(" ", StringComparison.Ordinal) ||
+                              part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) ||
+            parts[0].StartsWith(WorkName, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("업데이트 파일 경로가 올바르지 않습니다.");
+
+        string path = target;
+        foreach (string part in parts)
+        {
+            path = Path.Combine(path, part);
+            RejectReparsePoint(path);
+        }
+        return path;
+    }
+
+    private static void RejectReparsePoint(string path)
+    {
+        try
+        {
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException($"업데이트 경로에 링크가 포함되어 있습니다. {path}");
+        }
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
+    }
+
+    private static void Retire(string work)
+    {
+        // 커밋/롤백 기록을 유지한 채 먼저 이름을 바꾼다. 부분 삭제가 작업의 상태를 바꾸지 않는다.
+        string retired = work + "-retired-" + Guid.NewGuid().ToString("N");
+        Directory.Move(work, retired);
+        try { Directory.Delete(retired, recursive: true); }
+        catch (Exception error) when (IsFileFailure(error)) { }
+    }
+
+    internal static void CopyPayload(string source, string destination)
+    {
+        source = UpdateInstaller.NormalizeDirectory(source);
+        foreach (string file in Directory.GetFiles(source, "*", SearchOption.AllDirectories))
+            CopyDurable(file, Path.Combine(destination, file.Substring(source.Length + 1)));
+    }
+
+    private static void CopyDurable(string source, string destination)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        using var input = File.OpenRead(source);
+        using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        input.CopyTo(output);
+        output.Flush(flushToDisk: true);
+    }
+
+    private static void WriteDurable(string path, string value)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(value);
+        using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        output.Write(bytes, 0, bytes.Length);
+        output.Flush(flushToDisk: true);
+    }
+
+    private static void Move(string source, string destination, bool replace)
+    {
+        const int WriteThrough = 0x08;
+        const int ReplaceExisting = 0x01;
+        if (!MoveFileEx(source, destination, WriteThrough | (replace ? ReplaceExisting : 0)))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+
+    private static bool IsFileFailure(Exception error) =>
+        error is IOException or UnauthorizedAccessException or Win32Exception or SecurityException or InvalidDataException;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool MoveFileEx(string existingFile, string newFile, int flags);
+}

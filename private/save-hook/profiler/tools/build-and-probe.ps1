@@ -3,7 +3,8 @@
   CLR v4 인스턴스화 가능 여부를 한글 없이 검증한다.
   사용: powershell.exe -NoProfile -ExecutionPolicy Bypass -File build-and-probe.ps1
 #>
-[CmdletBinding()] param()
+[CmdletBinding()]
+param([string]$ProfilerPath)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $proot = Split-Path -Parent $here          # profiler/
@@ -35,15 +36,19 @@ $cl = $cl.Source
 
 New-Item -ItemType Directory -Force -Path $objDir, $binDir | Out-Null
 
-# 1) 프로파일러를 대체 출력명으로 빌드 (bin/HwpSaveHookProfiler.probe.dll)
-$probeDll = Join-Path $binDir 'HwpSaveHookProfiler.probe.dll'
-$srcProfiler = Join-Path $proot 'HwpSaveHookProfiler.cpp'
-$defProfiler = Join-Path $proot 'HwpSaveHookProfiler.def'
-Write-Host "[probe] building profiler -> $probeDll"
-& $cl /nologo /LD /EHsc /std:c++17 /W3 /utf-8 /O2 /MT `
-    "/I$incDir" "/Fo$(Join-Path $objDir 'profiler.obj')" "/Fe$probeDll" "$srcProfiler" `
-    /link "/DEF:$defProfiler" /MACHINE:X86 ole32.lib oleaut32.lib uuid.lib
-if ($LASTEXITCODE -ne 0) { throw "profiler build failed ($LASTEXITCODE)" }
+if ($ProfilerPath) {
+    $probeDll = (Resolve-Path -LiteralPath $ProfilerPath -ErrorAction Stop).Path
+} else {
+    # 1) 프로파일러를 대체 출력명으로 빌드 (bin/HwpSaveHookProfiler.probe.dll)
+    $probeDll = Join-Path $binDir 'HwpSaveHookProfiler.probe.dll'
+    $srcProfiler = Join-Path $proot 'HwpSaveHookProfiler.cpp'
+    $defProfiler = Join-Path $proot 'HwpSaveHookProfiler.def'
+    Write-Host "[probe] building profiler -> $probeDll"
+    & $cl /nologo /LD /EHsc /std:c++17 /W3 /utf-8 /O2 /MT `
+        "/I$incDir" "/Fo$(Join-Path $objDir 'profiler.obj')" "/Fe$probeDll" "$srcProfiler" `
+        /link "/DEF:$defProfiler" /MACHINE:X86 ole32.lib oleaut32.lib uuid.lib
+    if ($LASTEXITCODE -ne 0) { throw "profiler build failed ($LASTEXITCODE)" }
+}
 
 # 2) InstantiateProbe.exe 빌드
 $probeExe = Join-Path $binDir 'InstantiateProbe.exe'

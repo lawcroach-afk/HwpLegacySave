@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param()
 
 $ErrorActionPreference = 'Stop'
@@ -28,6 +28,10 @@ if ($LASTEXITCODE -ne 0) { throw "The GUI publish failed ($LASTEXITCODE)." }
 $nativeOutput = Join-Path $output 'profiler'
 New-Item -ItemType Directory -Force -Path $nativeOutput | Out-Null
 Copy-Item -LiteralPath (Join-Path $saveHook 'profiler/bin/HwpSaveHookProfiler.dll') -Destination $nativeOutput
+$probe = Join-Path $saveHook 'profiler/tools/build-and-probe.ps1'
+& $windowsPowerShell -NoProfile -File $probe -ProfilerPath (Join-Path $nativeOutput 'HwpSaveHookProfiler.dll')
+if ($LASTEXITCODE -ne 0) { throw "The packaged x86 profiler probe failed ($LASTEXITCODE)." }
+
 foreach ($notice in 'LICENSE', 'THIRD-PARTY-NOTICES.md') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $notice) -Destination $output
 }

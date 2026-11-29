@@ -4,13 +4,41 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
 using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using HwpSaveHook.Launcher;
 
 // 외부 테스트 프레임워크 없이(오프라인) 런처 순수 로직을 검증하는 자체 테스트.
 // 통과 시 exit 0, 하나라도 실패하면 exit 1.
+
+if (args is ["--self-interrupt-update", string payloadPath, string installPath])
+{
+    UpdateInstaller.ReplaceFiles(payloadPath, installPath, "9.0.0", _ =>
+    {
+        Environment.Exit(77);
+        return false;
+    });
+    return 1;
+}
+if (args is ["--self-sleep"])
+{
+    Thread.Sleep(TimeSpan.FromMinutes(1));
+    return 0;
+}
+
+Process StartSelf(params string[] arguments)
+{
+    string host = Environment.ProcessPath!;
+    var start = new ProcessStartInfo(host) { UseShellExecute = false, CreateNoWindow = true };
+    if (Path.GetFileNameWithoutExtension(host).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+        start.ArgumentList.Add(System.Reflection.Assembly.GetExecutingAssembly().Location);
+    foreach (string argument in arguments) start.ArgumentList.Add(argument);
+    return Process.Start(start)!;
+}
 
 if (args.Length > 0 && args is not ["--cli", _, _])
 {
@@ -152,6 +180,53 @@ Check("hash: missing file -> null", SaveHookLauncher.TryHashFile(Path.Combine(Pa
         Check("discovery: selects matching build in nested custom install", HwpInstallations.ChooseCandidate(candidates, customHash) == custom);
         Check("discovery: offers the first usable executable for normal launch", HwpInstallations.ChooseCandidate(candidates, "unknown") == generic);
         Check("discovery: explicitly selected custom path is accepted", HwpInstallations.FindPreferred(custom) == custom);
+
+        string hancom = Path.Combine(dir, "Program Files (x86)", "HNC");
+        string hwp2018 = Path.Combine(hancom, "Office 2018", "HOffice100", "Bin", "Hwp.exe");
+        string hwp2020 = Path.Combine(hancom, "Office 2020", "HOffice110", "Bin", "Hwp.exe");
+        string hwp2024 = Path.Combine(hancom, "Office 2024", "HOffice130", "Bin", "Hwp.exe");
+        string desktop2024 = Path.Combine(hancom, "Office 2024", "WindowsDesktopOffice", "Bin", "Hwp.exe");
+        foreach (string installed in new[] { hwp2018, hwp2020, hwp2024, desktop2024 })
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(installed)!);
+            File.Copy(Environment.ProcessPath!, installed);
+        }
+        var officeCandidates = new List<string>();
+        HwpInstallations.AddInstallLocation(officeCandidates, hancom);
+        Check("discovery: finds the 2018 layout", officeCandidates.Contains(hwp2018));
+        Check("discovery: finds the 2020 layout", officeCandidates.Contains(hwp2020));
+        Check("discovery: finds the 2024 layout", officeCandidates.Contains(hwp2024));
+        Check("discovery: finds WindowsDesktopOffice layout when Hwp.exe exists",
+            officeCandidates.Contains(desktop2024) && HwpInstallations.FindPreferred(desktop2024) == desktop2024);
+
+        string customRoot = Path.Combine(dir, "별도 설치");
+        string nested = Path.Combine(customRoot, "Arbitrary package", "Editor", "Application", "Hwp.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(nested)!);
+        File.Copy(Environment.ProcessPath!, nested);
+        Check("discovery: resolves a quoted folder with a version-independent layout",
+            HwpInstallations.ResolveInput($"\"{customRoot}\"").SequenceEqual(new[] { nested }));
+        Check("discovery: resolves an explicit folder with one executable", HwpInstallations.FindPreferred(customRoot) == nested);
+        Check("discovery: a folder with several installations returns all choices", HwpInstallations.ResolveInput(hancom).Count == 4);
+
+        string link = Path.Combine(dir, "한글 바로가기.lnk");
+        WindowsIntegration.CreateShortcut(link, nested);
+        Check("discovery: resolves a shortcut target without launching it",
+            HwpInstallations.ResolveInput(link).SequenceEqual(new[] { nested }));
+
+        SaveHookSettings.TryWriteDetectedPath(hwp2018, dir);
+        SaveHookSettings.WriteSelectedPath(nested, dir);
+        Check("discovery: transparent launch prefers the explicit selection over the cache",
+            HwpInstallations.ResolveLaunchPath(default, dir) == nested);
+        File.Delete(nested);
+        bool staleSelectionRejected = false;
+        try { HwpInstallations.ResolveLaunchPath(default, dir); }
+        catch (InvalidOperationException) { staleSelectionRejected = true; }
+        Check("discovery: transparent launch rejects a missing manual selection", staleSelectionRejected);
+        Check("discovery: a broken shortcut is ignored", HwpInstallations.ResolveInput(link).Count == 0);
+        SaveHookSettings.WriteSelectedPath(null, dir);
+        Check("discovery: automatic choice can use the detected path again",
+            HwpInstallations.ResolveLaunchPath(default, dir) == hwp2018);
+
         File.WriteAllText(custom, "not an executable");
         Check("discovery: rejects a non-executable Hwp.exe", HwpInstallations.FindPreferred(custom) is null);
     }
@@ -285,6 +360,20 @@ if (args is ["--cli", string dotnet, string cli])
         var missing = await RunPlan("--hwp", executable, "--profiler", Path.Combine(dir, "missing.dll"));
         Check("CLI: well-formed missing DLL has a structured plan",
             missing.Code == 0 && missing.Output.Contains("profiler-missing"));
+
+        string other = Path.Combine(dir, "다른 설치", "Hwp.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(other)!);
+        File.Copy(Environment.ProcessPath!, other);
+        var ambiguous = await RunCli("inspect", "--hwp", dir);
+        Check("CLI: an ambiguous folder requires a specific executable",
+            ambiguous.Code == 2 && !ambiguous.Error.Contains("Unhandled exception"));
+
+        string fakeHwpx = Path.Combine(dir, "invalid.hwpx");
+        string rejected = Path.Combine(dir, "rejected.hwp");
+        File.WriteAllText(fakeHwpx, "not a ZIP package");
+        var badExport = await RunCli("export-hwp", fakeHwpx, rejected);
+        Check("CLI: invalid HWPX fails without creating an output file",
+            badExport.Code == 1 && !File.Exists(rejected) && !badExport.Error.Contains("Unhandled exception"));
     }
     finally
     {
@@ -456,6 +545,43 @@ if (args is ["--cli", string dotnet, string cli])
             !capturedNormal.Environment.ContainsKey("COR_ENABLE_PROFILING") &&
             !capturedNormal.Environment.ContainsKey("HWP_SAVEHOOK_LOG"));
 
+        bool launchedDuringExport = false;
+        bool timedOut;
+        using (var occupied = new Mutex(true, mutex))
+        {
+            try
+            {
+                timedOut = Task.Factory.StartNew(() =>
+                {
+                    try
+                    {
+                        using var child = SaveHookLauncher.LaunchTransparentCore(plan, null, null,
+                            _ => { launchedDuringExport = true; return StartNoopProcess(); }, mutex,
+                            mutexTimeout: TimeSpan.FromMilliseconds(30)).Process;
+                        return false;
+                    }
+                    catch (HangulAlreadyRunningException) { return true; }
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).GetAwaiter().GetResult();
+            }
+            finally { occupied.ReleaseMutex(); }
+        }
+        Check("transparent: an export holding the mutex prevents another editor start", timedOut && !launchedDuringExport);
+
+        bool checkedLaunch = false, crossedInstallations = false;
+        try
+        {
+            using var child = SaveHookLauncher.LaunchTransparentCore(plan, null, null,
+                _ => { crossedInstallations = true; return StartNoopProcess(); }, mutex,
+                beforeStart: () => throw new HangulAlreadyRunningException("Another installation started.")).Process;
+        }
+        catch (HangulAlreadyRunningException) { checkedLaunch = true; }
+        Check("transparent: a conflicting installation found at launch prevents forwarding",
+            checkedLaunch && !crossedInstallations);
+        using (Process retry = Task.Factory.StartNew(() => SaveHookLauncher.LaunchTransparentCore(plan, null, null,
+            _ => StartNoopProcess(), mutex, mutexTimeout: TimeSpan.FromSeconds(1)).Process,
+            CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).GetAwaiter().GetResult())
+            Check("transparent: a rejected forward leaves the mutex reusable", retry.WaitForExit(5000));
+
         // Regression check: invoking this test host with unknown args (e.g. --version) must exit immediately, never recurse.
         if (string.Equals(Path.GetFileNameWithoutExtension(Environment.ProcessPath),
             "hwp-save-hook-tests", StringComparison.OrdinalIgnoreCase))
@@ -596,6 +722,34 @@ if (args is ["--cli", string dotnet, string cli])
             Check("assoc: leaves a command another app changed meanwhile", kept?.GetValue(null) as string == foreignCommand);
         }
 
+        string extensionPath = $@"{testRegistryRoot}\.hwp";
+        string commandPath = $@"{testRegistryRoot}\{testProgId}\shell\open\command";
+        WindowsIntegration.EnableFileAssociation(launcherExe, settingsDir, testRegistryRoot, testProgId, hasExistingSystemMapping: false);
+        using (var extension = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(extensionPath)!)
+            extension.SetValue(null, "Foreign.Editor");
+        WindowsIntegration.DisableFileAssociation(settingsDir, testRegistryRoot, testProgId);
+        using (var extension = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(extensionPath))
+            Check("assoc: disable preserves a newer extension default", extension?.GetValue(null) as string == "Foreign.Editor");
+
+        using (var extension = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(extensionPath, writable: true)!)
+            extension.DeleteValue("");
+        using (var command = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(commandPath, writable: true))
+            command?.DeleteValue("", throwOnMissingValue: false);
+        WindowsIntegration.EnableFileAssociation(launcherExe, settingsDir, testRegistryRoot, testProgId, hasExistingSystemMapping: false);
+        using (var extension = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(extensionPath))
+        {
+            Check("assoc: records ownership before creating the extension default",
+                extension?.GetValue(null) as string == testProgId &&
+                WindowsIntegration.ReadAssociationBackup(backupFile).Any(entry => entry is { CreatedExtensionMapping: true }));
+        }
+        using (var command = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(commandPath)!)
+            command.SetValue("Unrelated", "keep");
+        WindowsIntegration.DisableFileAssociation(settingsDir, testRegistryRoot, testProgId);
+        using (var extension = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(extensionPath))
+            Check("assoc: disable removes only the extension default it created", extension?.GetValue(null) is null);
+        using (var command = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(commandPath))
+            Check("assoc: disable preserves independent command metadata", command?.GetValue("Unrelated") as string == "keep");
+
         // 명령 판별
         Check("assoc: recognizes Hangul open commands",
             WindowsIntegration.IsHangulCommand(@"""C:\Program Files (x86)\HNC\Office 2022\HOffice120\bin\Hwp.exe"" ""%1""") &&
@@ -735,8 +889,60 @@ if (args is ["--cli", string dotnet, string cli])
     {
         string hwp = Path.Combine(dir, "saved.hwp");
         File.WriteAllBytes(hwp, [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0x00]);
-        Check("savedfile: CFB magic is an HWP candidate",
-            SavedFileInspector.Inspect(hwp).Kind == SavedFileKind.HwpCandidate);
+        Check("savedfile: a truncated file with CFB magic is rejected",
+            SavedFileInspector.Inspect(hwp).Kind == SavedFileKind.Unknown);
+
+        byte[] header = new byte[256];
+        Encoding.ASCII.GetBytes("HWP Document File").CopyTo(header, 0);
+        header[35] = 5;
+        string compound(string name, byte[] fileHeader, byte[]? docInfo)
+        {
+            string path = Path.Combine(dir, name);
+            CompoundFileFixture.Create(path, fileHeader, docInfo);
+            return path;
+        }
+
+        string valid = compound("valid.hwp", header, [1]);
+        Check("savedfile: a real CFB with HWP 5 streams qualifies",
+            SavedFileInspector.Inspect(valid).Kind == SavedFileKind.HwpCandidate);
+        using (var writer = new FileStream(valid, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+        {
+            SavedFileCheck locked = SavedFileInspector.Inspect(valid);
+            Check("savedfile: write-locked HWP asks the user to close the document",
+                locked.Kind == SavedFileKind.Unknown && locked.Note.Contains("닫은 뒤"));
+        }
+        string missingInfo = compound("missing-doc-info.hwp", header, null);
+        Check("savedfile: a real CFB without DocInfo is rejected",
+            SavedFileInspector.Inspect(missingInfo).Kind == SavedFileKind.Unknown);
+        Check("savedfile: a real CFB with empty DocInfo is rejected",
+            SavedFileInspector.Inspect(compound("empty-doc-info.hwp", header, [])).Kind == SavedFileKind.Unknown);
+        byte[] badVersion = (byte[])header.Clone();
+        badVersion[35] = 4;
+        Check("savedfile: a real CFB with a non-HWP5 version is rejected",
+            SavedFileInspector.Inspect(compound("bad-version.hwp", badVersion, [1])).Kind == SavedFileKind.Unknown);
+        byte[] wrongSignature = (byte[])header.Clone();
+        wrongSignature[0] = (byte)'X';
+        Check("savedfile: a real CFB with the wrong signature is rejected",
+            SavedFileInspector.Inspect(compound("foreign.hwp", wrongSignature, [1])).Kind == SavedFileKind.Unknown);
+
+        string published = Path.Combine(dir, "변환 결과.hwp");
+        Check("export: malformed Base64 leaves no result", !Try(() => HwpxExport.PublishHwp("invalid%", published)) &&
+            !File.Exists(published));
+        string malformed = Convert.ToBase64String(File.ReadAllBytes(hwp));
+        Check("export: invalid compound bytes leave no result or temporary file",
+            !Try(() => HwpxExport.PublishHwp(malformed, published)) && !File.Exists(published) &&
+            Directory.GetFiles(dir, ".hwp-export-*.tmp").Length == 0);
+        byte[] expectedHwp = File.ReadAllBytes(valid);
+        string encoded = Convert.ToBase64String(expectedHwp) + "\0\0";
+        HwpxExport.PublishHwp(encoded, published);
+        Check("export: valid HWP data with a BSTR terminator is published unchanged",
+            File.ReadAllBytes(published).SequenceEqual(expectedHwp));
+        bool refusedOverwrite = false;
+        try { HwpxExport.PublishHwp(encoded, published); }
+        catch (IOException) { refusedOverwrite = true; }
+        Check("export: an existing destination survives the final move",
+            refusedOverwrite && File.ReadAllBytes(published).SequenceEqual(expectedHwp) &&
+            Directory.GetFiles(dir, ".hwp-export-*.tmp").Length == 0);
 
         string hwpx = Path.Combine(dir, "saved.hwpx");
         using (var zip = ZipFile.Open(hwpx, ZipArchiveMode.Create))
@@ -747,6 +953,10 @@ if (args is ["--cli", string dotnet, string cli])
         }
         Check("savedfile: HWPX package is an HWPX candidate",
             SavedFileInspector.Inspect(hwpx).Kind == SavedFileKind.HwpxCandidate);
+        using (var zip = ZipFile.Open(hwpx, ZipArchiveMode.Update))
+            zip.CreateEntry("Contents/header.xml");
+        Check("savedfile: duplicate HWPX streams are rejected",
+            SavedFileInspector.Inspect(hwpx).Kind == SavedFileKind.Unknown);
 
         string text = Path.Combine(dir, "saved.txt");
         File.WriteAllText(text, "hello");
@@ -873,6 +1083,22 @@ if (args is ["--cli", string dotnet, string cli])
         RejitLog.ReadStatus([line + "il-installed", line + "compiled"], pid, 0x06000250) == RejitStatus.Applied &&
         RejitLog.ReadStatus([line + "il-installed", line + "compiled"], pid) == RejitStatus.NotObserved);
 
+    Check("ReJIT: reused PID does not inherit an older failed record",
+        RejitLog.ReadStatusForStart([line + "failed"], pid, 0x06000250, new DateTime(2026, 11, 27, 10, 1, 0))
+            == RejitStatus.NotObserved);
+    bool denied = false;
+    try { SaveHookLauncher.ValidateTransparentState(true, RunningHangulState.Unknown, null); }
+    catch (HangulAlreadyRunningException) { denied = true; }
+    Check("transparent: unreadable state requires explicit approval", denied);
+    SaveHookLauncher.ValidateTransparentState(true, RunningHangulState.Unknown, RunningHangulState.Unknown);
+    Check("transparent: approval for unreadable state does not cover a newly failed instance",
+        RejectsLaunch(() => SaveHookLauncher.ValidateTransparentState(true, RunningHangulState.SomeUnhooked, RunningHangulState.Unknown)));
+
+    bool RejectsLaunch(Action launch)
+    {
+        try { launch(); return false; }
+        catch (HangulAlreadyRunningException) { return true; }
+    }
     string settings = NewTempDir();
     try
     {
@@ -964,6 +1190,43 @@ if (args is ["--cli", string dotnet, string cli])
         Check("package: missing profiler DLL is rejected",
             ExtractFails(MakeZip("partial.zip", ("HwpSaveHook.exe", "a"), ("HwpSaveHook.exe.config", "b"))));
 
+        string signedWork = Path.Combine(dir, "signed");
+        Directory.CreateDirectory(signedWork);
+        string signedZip = Path.Combine(signedWork, "package.zip");
+        File.Copy(good, signedZip);
+        using (ECDsa signingKey = ECDsa.Create(ECCurve.NamedCurves.nistP256))
+        {
+            ECParameters publicParameters = signingKey.ExportParameters(false);
+            string publicKey = Convert.ToBase64String(publicParameters.Q.X!.Concat(publicParameters.Q.Y!).ToArray());
+            const string version = "9.0.0";
+            const string url = "https://example.invalid/package.zip";
+            string expiry = DateTimeOffset.UtcNow.AddDays(1).ToString("O");
+            string sha = SaveHookLauncher.TryHashFile(signedZip)!;
+            long size = new FileInfo(signedZip).Length;
+            byte[] message = UpdateManifestVerifier.CanonicalPayload(version, url, sha, size, expiry);
+            string signature = Convert.ToBase64String(signingKey.SignData(message, HashAlgorithmName.SHA256));
+            string manifest = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                version, artifact_url = url, sha256 = sha, size, expires_at = expiry, signature
+            });
+            string signedManifest = Path.Combine(signedWork, "manifest.json");
+            File.WriteAllText(signedManifest, manifest);
+            string verified = Path.Combine(dir, "verified");
+            Check("apply trust: validates signed manifest and original ZIP",
+                UpdateInstaller.ExtractVerified(signedWork, verified, publicKey, new Version(1, 0)).Version == new Version(9, 0, 0));
+            File.WriteAllText(signedManifest, manifest.Replace("9.0.0", "9.0.1"));
+            bool rejected = false;
+            try { UpdateInstaller.ExtractVerified(signedWork, Path.Combine(dir, "unsigned"), publicKey, new Version(1, 0)); }
+            catch (CryptographicException) { rejected = true; }
+            Check("apply trust: altered signature inputs never extract files", rejected && !Directory.Exists(Path.Combine(dir, "unsigned")));
+            File.WriteAllText(signedManifest, manifest);
+            using (var altered = new FileStream(signedZip, FileMode.Open, FileAccess.Write))
+                altered.WriteByte(0);
+            Check("apply trust: changed ZIP is rejected before extraction",
+                !Try(() => UpdateInstaller.ExtractVerified(signedWork, Path.Combine(dir, "changed"), publicKey, new Version(1, 0))) &&
+                !Directory.Exists(Path.Combine(dir, "changed")));
+        }
+
         string artifact = Path.Combine(dir, "artifact.bin");
         File.WriteAllText(artifact, "artifact");
         string artifactHash = SaveHookLauncher.TryHashFile(artifact)!;
@@ -981,6 +1244,38 @@ if (args is ["--cli", string dotnet, string cli])
             if (File.Exists(Path.Combine(install, "LICENSE"))) File.Delete(Path.Combine(install, "LICENSE"));
         }
 
+        string unrelated = Path.Combine(install, "notes.update-archive");
+        SeedInstall();
+        File.WriteAllText(unrelated, "keep this");
+        using (Process interrupted = StartSelf("--self-interrupt-update", payload, install))
+        {
+            bool exited = interrupted.WaitForExit(10_000);
+            if (!exited) interrupted.Kill();
+            Check("apply recovery: process interruption leaves a recoverable journal and an executable",
+                exited && interrupted.ExitCode == 77 && UpdateTransaction.HasPendingRecovery(install) &&
+                File.ReadAllText(Path.Combine(install, "HwpSaveHook.exe")) == "new-exe");
+        }
+        using (UpdateTransaction.Acquire(install))
+        {
+            Check("apply recovery: interrupted transaction restores originals and removes only new files",
+                UpdateTransaction.Recover(install) && !UpdateTransaction.Recover(install) &&
+                File.ReadAllText(Path.Combine(install, "HwpSaveHook.exe")) == "old-exe" &&
+                !File.Exists(Path.Combine(install, "LICENSE")) && File.ReadAllText(unrelated) == "keep this");
+        }
+
+        using (UpdateTransaction.Acquire(install))
+        {
+            bool contentionRejected = false;
+            try
+            {
+                using var competing = UpdateTransaction.OpenExclusive(
+                    Path.Combine(install, ".hwpsavehook-update.lock"), TimeSpan.FromMilliseconds(100));
+            }
+            catch (IOException) { contentionRejected = true; }
+            using var otherInstall = UpdateTransaction.Acquire(dir);
+            Check("apply: same installation is serialized while another installation can proceed", contentionRejected);
+        }
+
         SeedInstall();
         UpdateResult failed = UpdateInstaller.ReplaceFiles(payload, install, "9.0.0", _ => false);
         Check("apply: failed smoke check rolls back every file",
@@ -989,7 +1284,7 @@ if (args is ["--cli", string dotnet, string cli])
             File.ReadAllText(Path.Combine(install, "profiler", "HwpSaveHookProfiler.dll")) == "old-dll" &&
             !File.Exists(Path.Combine(install, "LICENSE")) &&
             Directory.GetDirectories(install, ".update-backup-*").Length == 0 &&
-            Directory.GetFiles(install, "*.update-*", SearchOption.AllDirectories).Length == 0);
+            Directory.GetFiles(install, "*.update-*", SearchOption.AllDirectories).SequenceEqual([unrelated]));
 
         string? smoked = null;
         UpdateResult applied = UpdateInstaller.ReplaceFiles(payload, install, "9.0.0", exe => { smoked = exe; return true; });
@@ -1011,11 +1306,23 @@ if (args is ["--cli", string dotnet, string cli])
             File.ReadAllText(Path.Combine(install, "HwpSaveHook.exe")) == "new-exe");
 
         string staging = Path.Combine(dir, "updates");
-        Check("apply: only Stage work folders are cleaned after success",
-            UpdateInstaller.StagedWorkDirectory(Path.Combine(staging, "update-9.0.0-ab", "payload"), staging)
-                == Path.Combine(staging, "update-9.0.0-ab") &&
-            UpdateInstaller.StagedWorkDirectory(payload, staging) is null &&
-            UpdateInstaller.StagedWorkDirectory(Path.Combine(dir, "update-x", "payload"), staging) is null);
+        string old = Path.Combine(staging, "update-9.0.0-" + Guid.NewGuid().ToString("N"));
+        string active = Path.Combine(staging, "update-9.0.0-" + Guid.NewGuid().ToString("N"));
+        foreach (string work in new[] { old, active })
+        {
+            Directory.CreateDirectory(work);
+            File.WriteAllText(Path.Combine(work, "lease"), "");
+            Directory.SetLastWriteTimeUtc(work, DateTime.UtcNow.AddDays(-10));
+        }
+        using (var activeLease = new FileStream(Path.Combine(active, "lease"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            UpdateInstaller.PruneStaging(staging, DateTime.UtcNow);
+            Check("apply: staging cleanup keeps an active job and removes an expired idle one",
+                Directory.Exists(active) && !Directory.Exists(old));
+        }
+        Check("apply: helper resolves only a Stage work folder",
+            UpdateInstaller.IsWorkspace(active, staging, "update-") &&
+            !UpdateInstaller.IsWorkspace(payload, staging, "update-"));
 
         Check("apply: helper arguments survive spaces and trailing backslashes",
             UpdateInstaller.QuoteArgument(@"C:\Program Files\Hwp\") == "\"C:\\Program Files\\Hwp\\\\\"");
@@ -1024,6 +1331,50 @@ if (args is ["--cli", string dotnet, string cli])
     {
         try { Directory.Delete(dir, recursive: true); } catch { /* best effort */ }
     }
+}
+
+using (var blocked = new ManualResetEventSlim())
+{
+    bool timedOut = false;
+    try
+    {
+        UpdateInstaller.WithDownloadDeadline<int>(TimeSpan.FromMilliseconds(100), blocked.Set, CancellationToken.None, _ =>
+        {
+            if (!blocked.Wait(TimeSpan.FromSeconds(5))) throw new InvalidOperationException("abort was never called");
+            throw new IOException("simulated interrupted response");
+        });
+    }
+    catch (IOException error) when (error.InnerException is IOException) { timedOut = true; }
+    Check("download: whole-transfer deadline aborts a blocked read and preserves its error", timedOut && blocked.IsSet);
+}
+using (var cancelled = new CancellationTokenSource())
+{
+    cancelled.Cancel();
+    bool aborted = false;
+    bool stopped = false;
+    try
+    {
+        UpdateInstaller.WithDownloadDeadline<int>(TimeSpan.FromMinutes(1), () => aborted = true,
+            cancelled.Token, _ => throw new InvalidOperationException("cancelled request must not start"));
+    }
+    catch (OperationCanceledException error) { stopped = error.CancellationToken == cancelled.Token; }
+    Check("download: caller cancellation is distinct from a deadline", aborted && stopped);
+}
+
+using (Process worker = StartSelf("--self-sleep"))
+using (var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(100)))
+{
+    bool canceled = false;
+    try { HwpxExport.WaitForWorker(worker, cancel.Token, TimeSpan.FromSeconds(10)); }
+    catch (OperationCanceledException) { canceled = true; }
+    Check("export: cancellation terminates the isolated worker", canceled && worker.HasExited);
+}
+using (Process worker = StartSelf("--self-sleep"))
+{
+    bool timedOut = false;
+    try { HwpxExport.WaitForWorker(worker, CancellationToken.None, TimeSpan.FromMilliseconds(100)); }
+    catch (IOException) { timedOut = true; }
+    Check("export: deadline terminates an unresponsive worker", timedOut && worker.HasExited);
 }
 
 static bool Try(Action action)
@@ -1035,3 +1386,31 @@ static bool Try(Action action)
 Console.WriteLine();
 Console.WriteLine($"{total - failures}/{total} passed, {failures} failed.");
 return failures == 0 ? 0 : 1;
+
+internal static class CompoundFileFixture
+{
+    internal static void Create(string path, byte[] header, byte[]? docInfo)
+    {
+        const uint createReadWrite = 0x1002;
+        Marshal.ThrowExceptionForHR(StgCreateDocfile(path, createReadWrite | SavedFileInspector.ShareExclusive,
+            0, out ICompoundStorage storage));
+        try
+        {
+            Write("FileHeader", header);
+            if (docInfo is not null) Write("DocInfo", docInfo);
+        }
+        finally { Marshal.ReleaseComObject(storage); }
+
+        void Write(string name, byte[] bytes)
+        {
+            Marshal.ThrowExceptionForHR(storage.CreateStream(name, createReadWrite | SavedFileInspector.ShareExclusive,
+                0, 0, out IStream stream));
+            try { stream.Write(bytes, bytes.Length, IntPtr.Zero); }
+            finally { Marshal.ReleaseComObject(stream); }
+        }
+    }
+
+    [DllImport("ole32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int StgCreateDocfile(string name, uint mode, uint reserved,
+        [MarshalAs(UnmanagedType.Interface)] out ICompoundStorage storage);
+}

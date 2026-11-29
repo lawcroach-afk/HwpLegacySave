@@ -7,7 +7,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Net;
-using System.Reflection;
+
 using System.Security;
 using System.Security.Cryptography;
 using System.Text;
@@ -50,7 +50,20 @@ public static class UpdateInstaller
 
     public static string StagingRoot => Path.Combine(SaveHookSettings.DefaultSettingsDirectory, "updates");
 
-    public static string ResultPath => Path.Combine(StagingRoot, "last-update-result.txt");
+    private static string ResultPath(string directory)
+    {
+        using SHA256 hash = SHA256.Create();
+        string path = NormalizeDirectory(directory).ToUpperInvariant();
+        string key = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(path))).Replace("-", "");
+        return Path.Combine(StagingRoot, $"result-{key}.txt");
+    }
+
+    internal static string NormalizeDirectory(string directory)
+    {
+        string full = new DirectoryInfo(directory).FullName;
+        return full.Length == Path.GetPathRoot(full)!.Length ? full :
+            full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+    }
 
     /// <summary>새 버전이 있으면 매니페스트를, 최신이면 null을 돌려준다.</summary>
     public static UpdateManifest? Check(CancellationToken cancellationToken = default)
@@ -73,20 +86,21 @@ public static class UpdateInstaller
     public static string Stage(UpdateManifest manifest, CancellationToken cancellationToken = default)
     {
         Directory.CreateDirectory(StagingRoot);
-        CleanupStaging();
+        PruneStaging(StagingRoot, DateTime.UtcNow);
         string work = Path.Combine(StagingRoot, $"update-{manifest.Version}-{Guid.NewGuid():N}");
         Directory.CreateDirectory(work);
         string archive = Path.Combine(work, "package.zip");
         try
         {
+            using var lease = OpenStageLease(work);
             using (var file = new FileStream(archive, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 Download(manifest.ArtifactUrl, manifest.Size, file, cancellationToken);
             }
             VerifyArtifact(archive, manifest.Sha256, manifest.Size);
-            string payload = Path.Combine(work, "payload");
-            ExtractPackage(archive, payload);
-            return payload;
+            cancellationToken.ThrowIfCancellationRequested();
+            File.WriteAllText(Path.Combine(work, "manifest.json"), manifest.SignedJson);
+            return work;
         }
         catch
         {
@@ -97,9 +111,13 @@ public static class UpdateInstaller
 
     internal static void VerifyArtifact(string path, string sha256, long size)
     {
-        var info = new FileInfo(path);
-        if (info.Length != size) throw new InvalidDataException("받은 업데이트 파일의 크기가 다릅니다.");
         using FileStream stream = File.OpenRead(path);
+        VerifyArtifact(stream, sha256, size);
+    }
+
+    private static void VerifyArtifact(Stream stream, string sha256, long size)
+    {
+        if (stream.Length != size) throw new InvalidDataException("받은 업데이트 파일의 크기가 올바르지 않습니다.");
         using SHA256 hash = SHA256.Create();
         string actual = BitConverter.ToString(hash.ComputeHash(stream)).Replace("-", "");
         if (!string.Equals(actual, sha256, StringComparison.OrdinalIgnoreCase))
@@ -111,19 +129,32 @@ public static class UpdateInstaller
     /// <summary>경로 탈출·과도한 항목·필수 파일 누락을 거부하며 ZIP을 푼다.</summary>
     internal static void ExtractPackage(string archive, string destination)
     {
+        using FileStream stream = File.OpenRead(archive);
+        ExtractPackage(stream, destination);
+    }
+
+    private static void ExtractPackage(Stream archive, string destination)
+    {
         string root = Path.GetFullPath(destination).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         Directory.CreateDirectory(root);
-        using ZipArchive zip = ZipFile.OpenRead(archive);
+        using var zip = new ZipArchive(archive, ZipArchiveMode.Read, leaveOpen: true);
         if (zip.Entries.Count > MaxEntries) throw new InvalidDataException("업데이트 파일의 항목이 너무 많습니다.");
         long total = 0;
         foreach (ZipArchiveEntry entry in zip.Entries)
         {
-            string target = Path.GetFullPath(Path.Combine(root, entry.FullName.Replace('/', Path.DirectorySeparatorChar)));
+            string entryPath = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
+            bool isDirectory = entryPath.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal);
+            string[] parts = entryPath.TrimEnd(Path.DirectorySeparatorChar).Split(Path.DirectorySeparatorChar);
+            if (parts.Any(part => part.Length == 0 || part is "." or ".." ||
+                                  part.EndsWith(".", StringComparison.Ordinal) || part.EndsWith(" ", StringComparison.Ordinal) ||
+                                  part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0))
+                throw new InvalidDataException("업데이트 ZIP에 올바르지 않은 파일 이름이 있습니다.");
+            string target = Path.GetFullPath(Path.Combine(root, entryPath));
             if (!target.StartsWith(root, StringComparison.OrdinalIgnoreCase))
             {
                 throw new InvalidDataException("업데이트 파일에 허용되지 않은 경로가 있습니다.");
             }
-            if (entry.FullName.EndsWith("/", StringComparison.Ordinal) || entry.FullName.EndsWith("\\", StringComparison.Ordinal))
+            if (isDirectory)
             {
                 Directory.CreateDirectory(target);
                 continue;
@@ -131,7 +162,18 @@ public static class UpdateInstaller
             total += entry.Length;
             if (total > UpdateManifestVerifier.MaxArtifactBytes * 4) throw new InvalidDataException("업데이트 파일이 너무 큽니다.");
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            entry.ExtractToFile(target, overwrite: false);
+            using Stream input = entry.Open();
+            using var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            var buffer = new byte[81920];
+            long remaining = entry.Length;
+            int read;
+            while ((read = input.Read(buffer, 0, buffer.Length)) != 0)
+            {
+                if ((remaining -= read) < 0) throw new InvalidDataException("ZIP 항목의 크기가 일치하지 않습니다.");
+                output.Write(buffer, 0, read);
+            }
+            if (remaining != 0) throw new InvalidDataException("ZIP 항목의 크기가 일치하지 않습니다.");
+            output.Flush(flushToDisk: true);
         }
 
         foreach (string required in RequiredFiles)
@@ -162,9 +204,16 @@ public static class UpdateInstaller
     /// <summary>
     /// 현재 런처를 임시 폴더로 복사해 헬퍼로 실행한다. 호출자는 바로 종료해야 한다.
     /// </summary>
-    public static Process LaunchHelper(string payload, string installDirectory, string launcherExecutable, bool relaunch)
+    public static Process LaunchHelper(string work, string installDirectory, string launcherExecutable, bool relaunch)
     {
-        string helperDir = Path.Combine(StagingRoot, $"helper-{Guid.NewGuid():N}");
+        if (!IsWorkspace(work, StagingRoot, "update-"))
+            throw new InvalidDataException("업데이트 작업 경로가 올바르지 않습니다.");
+        if (!string.Equals(NormalizeDirectory(installDirectory), NormalizeDirectory(Path.GetDirectoryName(launcherExecutable)!),
+                StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("실행 중인 런처의 설치 폴더가 일치하지 않습니다.");
+        using var lease = OpenStageLease(work);
+        File.WriteAllText(Path.Combine(work, "installation"), NormalizeDirectory(installDirectory));
+        string helperDir = Path.Combine(work, "helper");
         Directory.CreateDirectory(helperDir);
         string helper = Path.Combine(helperDir, Path.GetFileName(launcherExecutable));
         File.Copy(launcherExecutable, helper);
@@ -175,9 +224,9 @@ public static class UpdateInstaller
         var arguments = new List<string>
         {
             "--apply-update",
-            "--payload", payload,
             "--install-dir", installDirectory,
             "--parent-pid", current.Id.ToString(CultureInfo.InvariantCulture),
+            "--parent-start", current.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture),
         };
         if (relaunch) arguments.Add("--relaunch");
         var start = new ProcessStartInfo(helper, string.Join(" ", arguments.Select(QuoteArgument)))
@@ -189,150 +238,222 @@ public static class UpdateInstaller
     }
 
     /// <summary>헬퍼 프로세스의 본 작업. 파일을 교체하고 실패하면 원래 상태로 되돌린다.</summary>
-    public static UpdateResult Apply(string payload, string installDirectory, int parentProcessId,
-        Func<bool> isHangulRunning, Func<string, bool>? smoke = null, TimeSpan? parentTimeout = null)
+    public static UpdateResult Apply(string helperExecutable, string installDirectory, int parentProcessId,
+        long parentStartTicks, Func<bool> isHangulRunning)
     {
-        string version = ReadPayloadVersion(payload);
-        UpdateResult result;
+        string? version = null;
+        string? completedWork = null;
         try
         {
-            WaitForParent(parentProcessId, parentTimeout ?? TimeSpan.FromSeconds(60));
-            if (isHangulRunning())
-            {
-                result = new("failed", version, "한글이 실행 중이라 업데이트하지 않았습니다. 한글을 닫은 뒤 다시 시도하세요.");
-            }
-            else
-            {
-                result = ReplaceFiles(payload, installDirectory, version, smoke ?? RunSmoke);
-            }
+            string target = NormalizeDirectory(installDirectory);
+            string helper = Path.GetFullPath(helperExecutable);
+            string helperDirectory = Path.GetDirectoryName(helper)!;
+            string work = Path.GetDirectoryName(helperDirectory)!;
+            if (!IsWorkspace(work, StagingRoot, "update-"))
+                throw new InvalidDataException("업데이트 작업 경로가 올바르지 않습니다.");
+            if (Path.GetFileName(helperDirectory) != "helper" || Path.GetFileName(helper) != RequiredFiles[0])
+                throw new InvalidDataException("업데이트 도우미 실행 경로가 올바르지 않습니다.");
+
+            // 부모 PID가 재사용되면 기다리지 않는다. 설치본이 도우미와 같은지 잠금 안에서 확인한다.
+            // LaunchHelper releases the lease after starting us. The ZIP remains under this lease through apply.
+            using var lease = UpdateTransaction.OpenExclusive(Path.Combine(work, "lease"), TimeSpan.FromSeconds(5));
+            if (!string.Equals(File.ReadAllText(Path.Combine(work, "installation")), target, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("다운로드 작업의 설치 폴더가 일치하지 않습니다.");
+            completedWork = work;
+            WaitForParent(parentProcessId, parentStartTicks, TimeSpan.FromSeconds(60));
+            using var installLock = UpdateTransaction.Acquire(target);
+            string installedExe = Path.Combine(target, RequiredFiles[0]);
+            if (!SameFileContents(helper, installedExe))
+                throw new InvalidDataException("설치된 런처가 변경되었습니다. 새로 열린 런처에서 다시 시도하세요.");
+
+            UpdateTransaction.Recover(target);
+            UpdateManifest manifest = ReadSignedManifest(work, PublicKeyBase64, CurrentVersion);
+            version = manifest.Version.ToString();
+            using FileStream archive = OpenVerifiedArchive(work, manifest);
+            UpdateResult result = SaveHookLauncher.StartSingleInstance(isHangulRunning,
+                () => UpdateTransaction.Replace(target, version, RunSmoke, incoming =>
+                {
+                    ExtractPackage(archive, incoming);
+                    string? fileVersion = FileVersionInfo.GetVersionInfo(Path.Combine(incoming, RequiredFiles[0])).FileVersion;
+                    if (!Version.TryParse(fileVersion, out Version? executableVersion) ||
+                        UpdateManifestVerifier.Normalize(executableVersion) != UpdateManifestVerifier.Normalize(manifest.Version))
+                        throw new InvalidDataException("ZIP 안 런처 버전과 서명된 버전이 일치하지 않습니다.");
+                    if (!RunSmoke(Path.Combine(incoming, RequiredFiles[0])))
+                        throw new InvalidDataException("업데이트 파일이 설치 전 시작 검사를 통과하지 못했습니다.");
+                }));
+            WriteResult(target, result);
+            return result;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException
-                                      or InvalidDataException or TimeoutException or Win32Exception or InvalidOperationException)
+                                      or InvalidDataException or TimeoutException or Win32Exception or InvalidOperationException
+                                      or FormatException or CryptographicException or ArgumentException or NoUpdateAvailableException)
         {
-            result = new("failed", version, error.Message);
+            return new("failed", version, error.Message);
         }
-
-        WriteResult(result);
-        if (result.Status == "applied" && StagedWorkDirectory(payload) is string work) TryDeleteDirectory(work);
-        return result;
+        finally
+        {
+            if (completedWork is not null)
+            {
+                TryDeleteFile(Path.Combine(completedWork, "package.zip"));
+                TryDeleteFile(Path.Combine(completedWork, "manifest.json"));
+            }
+        }
     }
 
-    /// <summary>
-    /// Stage가 만든 작업 폴더(updates\update-*)일 때만 그 경로를 돌려준다.
-    /// 인자로 받은 경로의 상위 폴더를 무조건 지우지 않기 위한 확인이다.
-    /// </summary>
-    internal static string? StagedWorkDirectory(string payload, string? stagingRoot = null)
+    internal static UpdateManifest ExtractVerified(string work, string destination, string publicKey, Version currentVersion)
     {
-        string full = Path.GetFullPath(payload).TrimEnd(Path.DirectorySeparatorChar);
-        string? parent = Path.GetDirectoryName(full);
-        string root = Path.GetFullPath(stagingRoot ?? StagingRoot).TrimEnd(Path.DirectorySeparatorChar);
-        return parent is not null &&
-               string.Equals(Path.GetFileName(full), "payload", StringComparison.OrdinalIgnoreCase) &&
-               string.Equals(Path.GetDirectoryName(parent), root, StringComparison.OrdinalIgnoreCase) &&
-               Path.GetFileName(parent).StartsWith("update-", StringComparison.Ordinal)
-            ? parent : null;
+        UpdateManifest manifest = ReadSignedManifest(work, publicKey, currentVersion);
+        using FileStream archive = OpenVerifiedArchive(work, manifest);
+        ExtractPackage(archive, destination);
+        return manifest;
+    }
+
+    private static UpdateManifest ReadSignedManifest(string work, string publicKey, Version currentVersion)
+    {
+        using FileStream signed = File.OpenRead(Path.Combine(work, "manifest.json"));
+        if (signed.Length > UpdateManifestVerifier.MaxManifestBytes)
+            throw new InvalidDataException("업데이트 서명 파일이 너무 큽니다.");
+        using var reader = new StreamReader(signed, Encoding.UTF8);
+        return UpdateManifestVerifier.Verify(reader.ReadToEnd(), publicKey, currentVersion);
+    }
+
+    private static FileStream OpenVerifiedArchive(string work, UpdateManifest manifest)
+    {
+        FileStream archive = File.OpenRead(Path.Combine(work, "package.zip"));
+        try
+        {
+            VerifyArtifact(archive, manifest.Sha256, manifest.Size);
+            archive.Position = 0;
+            return archive;
+        }
+        catch
+        {
+            archive.Dispose();
+            throw;
+        }
+    }
+
+    private static bool SameFileContents(string first, string second)
+    {
+        using FileStream a = File.OpenRead(first);
+        using FileStream b = File.OpenRead(second);
+        using SHA256 hash = SHA256.Create();
+        return a.Length == b.Length && hash.ComputeHash(a).SequenceEqual(hash.ComputeHash(b));
+    }
+
+    internal static bool IsWorkspace(string path, string root, string prefix)
+    {
+        string full = NormalizeDirectory(path);
+        string name = Path.GetFileName(full);
+        return string.Equals(Path.GetDirectoryName(full), NormalizeDirectory(root), StringComparison.OrdinalIgnoreCase) &&
+            name.StartsWith(prefix, StringComparison.Ordinal) && name.Length >= prefix.Length + 32 &&
+            Guid.TryParseExact(name.Substring(name.Length - 32), "N", out _);
     }
 
     internal static UpdateResult ReplaceFiles(string payload, string installDirectory, string version, Func<string, bool> smoke)
     {
-        string source = Path.GetFullPath(payload);
-        string target = Path.GetFullPath(installDirectory);
-        string backup = Path.Combine(target, $".update-backup-{Guid.NewGuid():N}");
-        // 예전 실패분의 백업은 지우지 않는다. 복원마저 실패한 백업은 사용자가 직접 복원하는
-        // 최후 수단이므로(ISSUE-003), 다음 업데이트가 조용히 지우면 복원 재료가 사라진다.
-        // 성공·롤백-성공 시에는 그 실행이 만든 백업만 정리하고, 남는 것은 수 MB 수준이라 둔다.
-        var replaced = new List<(string Target, string? Backup)>();
-        string[] files = Directory.GetFiles(source, "*", SearchOption.AllDirectories);
-        try
-        {
-            foreach (string file in files)
-            {
-                string relative = file.Substring(source.Length).TrimStart(Path.DirectorySeparatorChar);
-                string destination = Path.Combine(target, relative);
-                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-
-                // 같은 볼륨에 먼저 복사한 뒤 이름만 바꿔 중간 상태를 짧게 한다.
-                string incoming = destination + $".update-{Guid.NewGuid():N}";
-                File.Copy(file, incoming);
-                string? saved = null;
-                if (File.Exists(destination))
-                {
-                    saved = Path.Combine(backup, relative);
-                    Directory.CreateDirectory(Path.GetDirectoryName(saved)!);
-                    // 로드된 DLL도 이름 변경은 허용된다.
-                    File.Move(destination, saved);
-                }
-                replaced.Add((destination, saved));
-                File.Move(incoming, destination);
-            }
-
-            if (!smoke(Path.Combine(target, "HwpSaveHook.exe")))
-            {
-                throw new InvalidOperationException("새 버전의 시작 검사에 실패했습니다.");
-            }
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException
-                                      or Win32Exception or SecurityException)
-        {
-            string? rollbackError = Rollback(replaced);
-            foreach (string leftover in Directory.GetFiles(target, "*.update-*", SearchOption.AllDirectories))
-            {
-                try { File.Delete(leftover); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-            }
-            if (rollbackError is null) TryDeleteDirectory(backup);
-            return new("rolled-back", version, rollbackError is null
-                ? $"업데이트를 되돌렸습니다. {error.Message}"
-                : $"업데이트 실패 후 복원도 실패했습니다. {backup} 폴더의 파일로 직접 복원하세요. {rollbackError}");
-        }
-
-        // 이전 프로파일러 DLL이 다른 세션의 한글에 로드돼 있으면 지금은 지울 수 없다. 다음 업데이트 때 다시 정리한다.
-        TryDeleteDirectory(backup);
-        return new("applied", version, null);
+        using var installLock = UpdateTransaction.Acquire(installDirectory);
+        UpdateTransaction.Recover(installDirectory);
+        return UpdateTransaction.Replace(installDirectory, version, smoke,
+            incoming => UpdateTransaction.CopyPayload(payload, incoming));
     }
 
-    private static string? Rollback(List<(string Target, string? Backup)> replaced)
+    public static bool CanRelaunch(string directory) => !UpdateTransaction.HasPendingRecovery(directory);
+
+    public static Process LaunchRecoveryHelper(string launcher, string[] forwardedArgs)
     {
-        var failures = new List<string>();
-        for (int i = replaced.Count - 1; i >= 0; i--)
+        string work = Path.Combine(StagingRoot, "recovery-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(work);
+        string helper = Path.Combine(work, RequiredFiles[0]);
+        File.Copy(launcher, helper);
+        File.Copy(launcher + ".config", helper + ".config");
+        using Process current = Process.GetCurrentProcess();
+        string arguments = string.Join(" ", new[]
         {
-            (string destination, string? saved) = replaced[i];
-            try
+            "--recover-update", "--install-dir", Path.GetDirectoryName(launcher)!,
+            "--parent-pid", current.Id.ToString(CultureInfo.InvariantCulture),
+            "--parent-start", current.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture),
+            "--relaunch"
+        }.Concat(new[] { "--forward" }).Concat(forwardedArgs).Select(QuoteArgument));
+        return Process.Start(new ProcessStartInfo(helper, arguments) { UseShellExecute = false })
+            ?? throw new InvalidOperationException("업데이트 복구 도우미를 시작하지 못했습니다.");
+    }
+
+    public static UpdateResult RecoverAfterParentExit(string helper, string directory, int parent, long start)
+    {
+        string work = Path.GetDirectoryName(helper)!;
+        try
+        {
+            if (!IsWorkspace(work, StagingRoot, "recovery-"))
+                throw new InvalidDataException("업데이트 복구 도우미 경로가 올바르지 않습니다.");
+            using var lease = OpenStageLease(work);
+            WaitForParent(parent, start, TimeSpan.FromSeconds(60));
+            using var installLock = UpdateTransaction.Acquire(directory);
+            if (!UpdateTransaction.HasPendingRecovery(directory))
+                return new UpdateResult("recovered", null, null);
+            if (!SameFileContents(helper, Path.Combine(directory, RequiredFiles[0])))
+                throw new InvalidDataException("복구를 시작한 런처와 설치된 런처가 일치하지 않습니다.");
+            var result = SaveHookLauncher.StartSingleInstance(SaveHookLauncher.IsHangulRunningInSession, () =>
             {
-                if (File.Exists(destination)) File.Delete(destination);
-                if (saved is not null) File.Move(saved, destination);
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            {
-                failures.Add($"{destination}: {error.Message}");
-            }
+                UpdateTransaction.Recover(directory);
+                return new UpdateResult("rolled-back", null, "중단된 업데이트에서 이전 설치를 복구했습니다.");
+            });
+            WriteResult(directory, result);
+            return result;
         }
-        return failures.Count == 0 ? null : string.Join("; ", failures);
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException or
+                                      InvalidOperationException or InvalidDataException or TimeoutException or Win32Exception)
+        {
+            return new UpdateResult("recovery-required", null, error.Message);
+        }
+    }
+
+    public static bool CheckRuntimeFiles(string directory)
+    {
+        string executable = Path.Combine(directory, RequiredFiles[0]);
+        HwpBuildInfo profiler = HwpBuildInspector.Inspect(Path.Combine(directory, RequiredFiles[2]));
+        if (HwpBuildInspector.Inspect(executable).Kind != HwpBuildKind.Managed ||
+            profiler.Kind != HwpBuildKind.Native || !profiler.IsX86) return false;
+        var config = new System.Xml.XmlDocument { XmlResolver = null };
+        using var reader = System.Xml.XmlReader.Create(Path.Combine(directory, RequiredFiles[1]),
+            new System.Xml.XmlReaderSettings { DtdProcessing = System.Xml.DtdProcessing.Prohibit });
+        config.Load(reader);
+        return config.DocumentElement?.Name == "configuration";
     }
 
     private static bool RunSmoke(string executable)
     {
-        // PE가 아닌 파일을 실행하면 Windows가 오류 대화상자를 띄워 헬퍼가 멈춘다. 실행 전에 구조를 확인한다.
-        if (HwpBuildInspector.Inspect(executable).Kind != HwpBuildKind.Managed) return false;
-        string profiler = Path.Combine(Path.GetDirectoryName(executable)!, "profiler", "HwpSaveHookProfiler.dll");
-        if (HwpBuildInspector.Inspect(profiler).Kind != HwpBuildKind.Native) return false;
+        if (!CheckRuntimeFiles(Path.GetDirectoryName(executable)!)) return false;
 
         using Process? process = Process.Start(new ProcessStartInfo(executable, "--smoke") { UseShellExecute = false });
         if (process is null) return false;
         if (!process.WaitForExit(30_000))
         {
-            try { process.Kill(); } catch (InvalidOperationException) { } catch (Win32Exception) { }
+            try
+            {
+                process.Kill();
+                process.WaitForExit(5000);
+            }
+            catch (InvalidOperationException) { }
+            catch (Win32Exception) { }
             return false;
         }
         return process.ExitCode == 0;
     }
 
-    private static void WaitForParent(int processId, TimeSpan timeout)
+    private static void WaitForParent(int processId, long startTicks, TimeSpan timeout)
     {
         Process parent;
         try { parent = Process.GetProcessById(processId); }
         catch (ArgumentException) { return; }
         using (parent)
         {
+            try
+            {
+                if (parent.HasExited || parent.StartTime.ToUniversalTime().Ticks != startTicks) return;
+            }
+            catch (InvalidOperationException) when (parent.HasExited) { return; }
+
             if (!parent.WaitForExit((int)timeout.TotalMilliseconds))
             {
                 throw new TimeoutException("이전 런처가 종료되지 않아 업데이트하지 않았습니다.");
@@ -340,38 +461,27 @@ public static class UpdateInstaller
         }
     }
 
-    private static string ReadPayloadVersion(string payload)
-    {
-        try
-        {
-            return FileVersionInfo.GetVersionInfo(Path.Combine(payload, "HwpSaveHook.exe")).FileVersion ?? "";
-        }
-        catch (Exception error) when (error is IOException or FileNotFoundException or ArgumentException)
-        {
-            return "";
-        }
-    }
-
-    public static void WriteResult(UpdateResult result)
+    private static void WriteResult(string directory, UpdateResult result)
     {
         try
         {
             Directory.CreateDirectory(StagingRoot);
-            string text = string.Join("\n", result.Status, result.Version ?? "", (result.Message ?? "").Replace("\n", " "));
-            SaveHookSettings.WriteSettingAtomic(ResultPath, text, StagingRoot);
+            string message = (result.Message ?? "").Replace("\r", " ").Replace("\n", " ");
+            string text = string.Join("\n", result.Status, result.Version ?? "", message);
+            SaveHookSettings.WriteSettingAtomic(ResultPath(directory), text, StagingRoot);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException) { }
     }
 
-    /// <summary>헬퍼가 남긴 결과를 한 번만 읽는다.</summary>
-    public static UpdateResult? ConsumeResult()
+    public static UpdateResult? ConsumeResult(string directory)
     {
+        string path = ResultPath(directory);
+        string claimed = path + "." + Guid.NewGuid().ToString("N");
         try
         {
-            if (!File.Exists(ResultPath)) return null;
-            string[] lines = File.ReadAllText(ResultPath).Split('\n');
-            File.Delete(ResultPath);
-            if (lines.Length < 1 || lines[0] is not ("applied" or "rolled-back" or "failed")) return null;
+            File.Move(path, claimed);
+            string[] lines = File.ReadAllText(claimed).Split('\n');
+            if (lines[0] is not ("applied" or "rolled-back" or "failed" or "recovery-required")) return null;
             return new UpdateResult(lines[0], lines.Length > 1 && lines[1].Length > 0 ? lines[1] : null,
                 lines.Length > 2 && lines[2].Length > 0 ? lines[2] : null);
         }
@@ -379,24 +489,41 @@ public static class UpdateInstaller
         {
             return null;
         }
+        finally
+        {
+            try { File.Delete(claimed); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException) { }
+        }
     }
 
-    /// <summary>지난 업데이트가 남긴 임시 폴더를 정리한다. 실행 중인 헬퍼 폴더는 잠겨 있어 다음에 다시 시도한다.</summary>
-    public static void CleanupStaging()
+    private static FileStream OpenStageLease(string work) =>
+        new FileStream(Path.Combine(work, "lease"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Delete);
+
+    internal static void PruneStaging(string root, DateTime utcNow)
     {
         try
         {
-            if (!Directory.Exists(StagingRoot)) return;
-            foreach (string directory in Directory.GetDirectories(StagingRoot))
+            foreach (DirectoryInfo directory in new DirectoryInfo(root).EnumerateDirectories())
             {
-                string name = Path.GetFileName(directory);
-                if (name.StartsWith("update-", StringComparison.Ordinal) || name.StartsWith("helper-", StringComparison.Ordinal))
+                if (!(IsWorkspace(directory.FullName, root, "update-") || IsWorkspace(directory.FullName, root, "recovery-")) ||
+                    (directory.Attributes & FileAttributes.ReparsePoint) != 0 ||
+                    utcNow - directory.LastWriteTimeUtc < TimeSpan.FromDays(7) ||
+                    !File.Exists(Path.Combine(directory.FullName, "lease"))) continue;
+                try
                 {
-                    TryDeleteDirectory(directory);
+                    using var lease = OpenStageLease(directory.FullName);
+                    TryDeleteDirectory(directory.FullName);
                 }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException) { }
             }
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException) { }
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try { File.Delete(path); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException) { }
     }
 
     private static void TryDeleteDirectory(string path)
@@ -422,9 +549,10 @@ public static class UpdateInstaller
         request.Timeout = (int)RequestTimeout.TotalMilliseconds;
         request.ReadWriteTimeout = (int)RequestTimeout.TotalMilliseconds;
         request.AllowAutoRedirect = true;
+        request.MaximumAutomaticRedirections = 5;
         request.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
-        using CancellationTokenRegistration registration = cancellationToken.Register(request.Abort);
-        try
+        TimeSpan timeout = destination is null ? TimeSpan.FromSeconds(30) : TimeSpan.FromMinutes(2);
+        return WithDownloadDeadline(timeout, request.Abort, cancellationToken, token =>
         {
             using var response = (HttpWebResponse)request.GetResponse();
             if (response.ResponseUri.Scheme != Uri.UriSchemeHttps)
@@ -432,24 +560,40 @@ public static class UpdateInstaller
                 throw new InvalidOperationException("업데이트 주소가 HTTPS가 아닌 곳으로 이동했습니다.");
             }
             using Stream body = response.GetResponseStream() ?? throw new IOException("응답 본문이 없습니다.");
-            var memory = destination is null ? new MemoryStream() : null;
+            using var memory = destination is null ? new MemoryStream() : null;
             Stream sink = destination ?? memory!;
             var buffer = new byte[81920];
             long total = 0;
             int read;
             while ((read = body.Read(buffer, 0, buffer.Length)) > 0)
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                token.ThrowIfCancellationRequested();
                 total += read;
                 if (total > limit) throw new InvalidDataException("받은 데이터가 허용 크기를 넘었습니다.");
                 sink.Write(buffer, 0, read);
             }
+            token.ThrowIfCancellationRequested();
             sink.Flush();
             return memory?.ToArray() ?? [];
-        }
-        catch (WebException error) when (cancellationToken.IsCancellationRequested)
+        });
+    }
+
+    internal static T WithDownloadDeadline<T>(TimeSpan timeout, Action abort, CancellationToken cancellationToken,
+        Func<CancellationToken, T> transfer)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(timeout);
+        using CancellationTokenRegistration registration = deadline.Token.Register(abort);
+        try
         {
-            throw new OperationCanceledException("업데이트 확인을 취소했습니다.", error, cancellationToken);
+            deadline.Token.ThrowIfCancellationRequested();
+            return transfer(deadline.Token);
+        }
+        catch (Exception error) when (deadline.IsCancellationRequested &&
+                                      error is WebException or IOException or OperationCanceledException)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new IOException("업데이트 다운로드의 전체 제한 시간을 초과했습니다.", error);
         }
         catch (WebException error)
         {

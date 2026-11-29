@@ -55,24 +55,85 @@ public static class HwpInstallations
         cancellationToken.ThrowIfCancellationRequested();
         if (explicitPath is not null)
         {
-            string path = Path.GetFullPath(explicitPath);
-            if (!PathComparer.Equals(Path.GetFileName(path), "Hwp.exe"))
-            {
-                throw new ArgumentException("Select Hwp.exe.");
-            }
-            return IsExecutable(path) ? path : null;
+            IReadOnlyList<string> matches = ResolveInput(explicitPath, cancellationToken);
+            if (matches.Count > 1)
+                throw new ArgumentException("이 폴더에 한글 실행 파일이 여러 개 있습니다. 사용할 Hwp.exe의 전체 경로를 지정하세요.");
+            return matches.FirstOrDefault();
         }
 
-        return ChooseCandidate(Discover(cancellationToken), SaveHookLauncher.DefaultExpectedSha256, cancellationToken);
+        return ChoosePreferred(Discover(cancellationToken), cancellationToken);
+    }
+
+    public static string? ChoosePreferred(IEnumerable<string> candidates, CancellationToken cancellationToken = default) =>
+        ChooseCandidate(candidates, SaveHookLauncher.DefaultExpectedSha256, cancellationToken);
+
+    /// <summary>붙여넣은 실행 파일, 바로가기 또는 폴더를 실행 가능한 한글 경로로 변환한다.</summary>
+    public static IReadOnlyList<string> ResolveInput(string input, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        string value = Environment.ExpandEnvironmentVariables(input.Trim().Trim('"'));
+        if (string.IsNullOrWhiteSpace(value))
+            throw new ArgumentException("Hwp.exe, 한글 바로가기 또는 설치 폴더 경로를 입력하세요.");
+
+        string path = Path.GetFullPath(value);
+        if (Directory.Exists(path))
+        {
+            var candidates = new List<string>();
+            AddInstallLocation(candidates, path, cancellationToken);
+            AddNestedExecutables(candidates, path, maxDirectories: 768, cancellationToken);
+            return ExecutablePaths(candidates, cancellationToken).ToList();
+        }
+
+        if (PathComparer.Equals(Path.GetExtension(path), ".lnk"))
+            return ReadShortcutTarget(path) is string target && IsExecutable(target) ? [target] : [];
+        if (!PathComparer.Equals(Path.GetFileName(path), "Hwp.exe"))
+            throw new ArgumentException("Hwp.exe, 한글 바로가기 또는 설치 폴더를 지정하세요.");
+        return IsExecutable(path) ? [path] : [];
+    }
+
+    public static string? TryValidateSavedPath(string stored, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            string path = Path.GetFullPath(stored);
+            return PathComparer.Equals(Path.GetFileName(path), "Hwp.exe") && IsExecutable(path) ? path : null;
+        }
+        catch (Exception error) when (error is ArgumentException or IOException or NotSupportedException or
+                                      UnauthorizedAccessException or SecurityException)
+        {
+            return null;
+        }
+    }
+
+    internal static string? ResolveLaunchPath(CancellationToken cancellationToken, string? settingsDirectory = null)
+    {
+        string? selected = SaveHookSettings.ReadSelectedPathRaw(settingsDirectory);
+        if (selected is not null)
+        {
+            return TryValidateSavedPath(selected, cancellationToken) ??
+                throw new InvalidOperationException("지정한 한글 실행 파일을 찾을 수 없습니다. 런처에서 경로를 다시 지정하거나 [자동 선택]을 누르세요.");
+        }
+
+        string? cached = SaveHookSettings.ReadDetectedPathRaw(settingsDirectory);
+        if (cached is not null && TryValidateSavedPath(cached, cancellationToken) is string valid)
+            return valid;
+
+        string? found = FindPreferred(cancellationToken: cancellationToken);
+        SaveHookSettings.TryWriteDetectedPath(found, settingsDirectory);
+        return found;
     }
 
     /// <summary>이 PC에서 찾은 실행 가능한 Hwp.exe 전체(중복 제거, 탐지 순서).</summary>
     public static IReadOnlyList<string> FindAll(CancellationToken cancellationToken = default) =>
-        Discover(cancellationToken).Distinct(PathComparer).Where(path =>
+        ExecutablePaths(Discover(cancellationToken), cancellationToken).ToList();
+
+    private static IEnumerable<string> ExecutablePaths(IEnumerable<string> paths, CancellationToken cancellationToken) =>
+        paths.Distinct(PathComparer).Where(path =>
         {
             cancellationToken.ThrowIfCancellationRequested();
             return IsExecutable(path);
-        }).ToList();
+        });
 
     internal static string? ChooseCandidate(IEnumerable<string> candidates, string expectedSha256,
         CancellationToken cancellationToken = default)
@@ -100,8 +161,8 @@ public static class HwpInstallations
     private static List<string> Discover(CancellationToken cancellationToken)
     {
         var candidates = new List<string>();
-        RegistryView[] views = Environment.Is64BitOperatingSystem
-            ? [RegistryView.Registry32, RegistryView.Registry64] : [RegistryView.Registry32];
+        var scannedFolders = new HashSet<string>(PathComparer);
+        RegistryView[] views = GetRegistryViews();
         foreach (RegistryView view in views)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -111,34 +172,37 @@ public static class HwpInstallations
                     @"Software\Microsoft\Windows\CurrentVersion\App Paths\Hwp.exe"));
             }
 
-            string? classId = ReadRegistry(RegistryHive.ClassesRoot, view, @"HWPFrame.HwpObject\CLSID");
-            if (Guid.TryParse(classId, out Guid clsid))
-            {
-                AddCandidate(candidates, ReadRegistry(RegistryHive.ClassesRoot, view, $@"CLSID\{clsid:B}\LocalServer32"));
-            }
+            if (ReadAutomationServer(view) is string server) candidates.Add(server);
 
             AddCandidate(candidates, ReadRegistry(RegistryHive.ClassesRoot, view,
                 @"Applications\Hwp.exe\shell\open\command"));
-            string? documentType = ReadRegistry(RegistryHive.ClassesRoot, view, ".hwp");
-            if (!string.IsNullOrWhiteSpace(documentType))
+            foreach (string extension in new[] { ".hwp", ".hwpx" })
             {
-                AddCandidate(candidates, ReadRegistry(RegistryHive.ClassesRoot, view, $@"{documentType}\shell\open\command"));
+                string? documentType = ReadRegistry(RegistryHive.ClassesRoot, view, extension);
+                if (!string.IsNullOrWhiteSpace(documentType))
+                    AddCandidate(candidates, ReadRegistry(RegistryHive.ClassesRoot, view, $@"{documentType}\shell\open\command"));
+
+                string? userChoice = ReadRegistry(RegistryHive.CurrentUser, view,
+                    $@"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{extension}\UserChoice", "ProgId");
+                if (!string.IsNullOrWhiteSpace(userChoice) && !PathComparer.Equals(userChoice, documentType))
+                    AddCandidate(candidates, ReadRegistry(RegistryHive.ClassesRoot, view, $@"{userChoice}\shell\open\command"));
             }
         }
 
         foreach (RegistryView view in views)
         {
-            AddHancomRegistry(candidates, RegistryHive.LocalMachine, view, cancellationToken);
-            AddHancomRegistry(candidates, RegistryHive.CurrentUser, view, cancellationToken);
+            AddHancomRegistry(candidates, ScanFolder, RegistryHive.LocalMachine, view, cancellationToken);
+            AddHancomRegistry(candidates, ScanFolder, RegistryHive.CurrentUser, view, cancellationToken);
         }
 
         foreach (RegistryView view in views)
         {
-            AddInstalledProducts(candidates, RegistryHive.CurrentUser, view, cancellationToken);
-            AddInstalledProducts(candidates, RegistryHive.LocalMachine, view, cancellationToken);
+            AddInstalledProducts(candidates, ScanFolder, RegistryHive.CurrentUser, view, cancellationToken);
+            AddInstalledProducts(candidates, ScanFolder, RegistryHive.LocalMachine, view, cancellationToken);
         }
 
         AddRunningHangul(candidates);
+        AddStartMenuShortcuts(candidates, cancellationToken);
 
         var roots = new[] { "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432" }
             .Select(Environment.GetEnvironmentVariable).OfType<string>().ToList();
@@ -154,11 +218,115 @@ public static class HwpInstallations
         foreach (string root in roots.Distinct(PathComparer))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            AddInstallLocation(candidates, Path.Combine(root, "HNC"), cancellationToken);
-            AddInstallLocation(candidates, Path.Combine(root, "Hancom"), cancellationToken);
+            foreach (string vendor in new[] { "HNC", "Hancom" })
+                ScanFolder(Path.Combine(root, vendor));
         }
 
         return candidates;
+
+        void ScanFolder(string folder)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!scannedFolders.Add(folder) || !Directory.Exists(folder)) return;
+            AddInstallLocation(candidates, folder, cancellationToken);
+            AddNestedExecutables(candidates, folder, maxDirectories: 256, cancellationToken);
+        }
+    }
+
+    private static void AddStartMenuShortcuts(ICollection<string> candidates, CancellationToken cancellationToken)
+    {
+        string[] folders = [Environment.GetFolderPath(Environment.SpecialFolder.Programs),
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms)];
+        foreach (string root in folders.Distinct(PathComparer))
+        {
+            if (string.IsNullOrEmpty(root)) continue;
+            foreach (string folder in WalkDirectories(root, maxDepth: 3, maxDirectories: 256, cancellationToken))
+            {
+                string[] shortcuts;
+                try { shortcuts = Directory.GetFiles(folder, "*.lnk"); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException) { continue; }
+                foreach (string shortcut in shortcuts)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    string name = shortcut.Substring(root.Length);
+                    if (ProductNames.Any(term => name.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0) &&
+                        ReadShortcutTarget(shortcut) is string path)
+                        candidates.Add(path);
+                }
+            }
+        }
+    }
+
+    private static string? ReadShortcutTarget(string shortcut)
+    {
+        string? target = WindowsIntegration.ReadShortcut(shortcut)?.TargetPath;
+        if (string.IsNullOrWhiteSpace(target)) return null;
+        string? path = NormalizeAbsolutePath(Environment.ExpandEnvironmentVariables(target!));
+        return path is not null && PathComparer.Equals(Path.GetFileName(path), "Hwp.exe") ? path : null;
+    }
+
+    private static void AddNestedExecutables(ICollection<string> candidates, string root, int maxDirectories,
+        CancellationToken cancellationToken)
+    {
+        foreach (string folder in WalkDirectories(root, maxDepth: 5, maxDirectories, cancellationToken))
+        {
+            string path = Path.Combine(folder, "Hwp.exe");
+            if (File.Exists(path)) candidates.Add(path);
+        }
+    }
+
+    private static IEnumerable<string> WalkDirectories(string root, int maxDepth, int maxDirectories,
+        CancellationToken cancellationToken)
+    {
+        var pending = new Queue<(string Path, int Depth)>();
+        pending.Enqueue((root, 0));
+        int visited = 0;
+        while (pending.Count > 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var (path, depth) = pending.Dequeue();
+            visited++;
+            yield return path;
+
+            if (depth >= maxDepth || visited + pending.Count >= maxDirectories) continue;
+            foreach (string child in Directories(path, "*"))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (IsReparsePoint(child)) continue;
+                pending.Enqueue((child, depth + 1));
+                if (visited + pending.Count >= maxDirectories) break;
+            }
+        }
+    }
+
+    private static bool IsReparsePoint(string path)
+    {
+        try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException) { return true; }
+    }
+
+    /// <summary>Windows에 등록된 한글 오토메이션 서버 경로. 한글을 시작하지 않는다.</summary>
+    public static IReadOnlyDictionary<RegistryView, string> GetAutomationServers()
+    {
+        var servers = new Dictionary<RegistryView, string>();
+        foreach (RegistryView view in GetRegistryViews())
+        {
+            if (ReadAutomationServer(view) is string path) servers.Add(view, path);
+        }
+        return servers;
+    }
+
+    private static RegistryView[] GetRegistryViews() => Environment.Is64BitOperatingSystem
+        ? [RegistryView.Registry32, RegistryView.Registry64] : [RegistryView.Registry32];
+
+    private static string? ReadAutomationServer(RegistryView view)
+    {
+        string? classId = ReadRegistry(RegistryHive.ClassesRoot, view, @"HWPFrame.HwpObject\CLSID");
+        if (!Guid.TryParse(classId, out Guid clsid)) return null;
+
+        string key = $@"CLSID\{clsid:B}\LocalServer32";
+        return ParseExecutable(ReadRegistry(RegistryHive.ClassesRoot, view, key, "ServerExecutable"))
+            ?? ParseExecutable(ReadRegistry(RegistryHive.ClassesRoot, view, key));
     }
 
     /// <summary>
@@ -169,7 +337,7 @@ public static class HwpInstallations
     /// - HNC\Shared\Common{버전}: "Common Path" = ...\Bin\
     /// - HNC\Shared\HncUpdate\HOffice_*: Path = 설치 루트
     /// </summary>
-    private static void AddHancomRegistry(ICollection<string> candidates, RegistryHive hive, RegistryView view,
+    private static void AddHancomRegistry(ICollection<string> candidates, Action<string> scanFolder, RegistryHive hive, RegistryView view,
         CancellationToken cancellationToken)
     {
         try
@@ -228,7 +396,7 @@ public static class HwpInstallations
         {
             if (value is not null && NormalizeAbsolutePath(Clean(value)) is string path)
             {
-                AddInstallLocation(candidates, path, cancellationToken);
+                scanFolder(path);
             }
         }
 
@@ -250,7 +418,7 @@ public static class HwpInstallations
         }
     }
 
-    private static string? TryGetProcessPath(int processId)
+    internal static string? TryGetProcessPath(int processId)
     {
         const uint queryLimitedInformation = 0x1000;
         IntPtr handle = OpenProcess(queryLimitedInformation, false, processId);
@@ -292,13 +460,13 @@ public static class HwpInstallations
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CloseHandle(IntPtr handle);
 
-    private static string? ReadRegistry(RegistryHive hive, RegistryView view, string subKey)
+    private static string? ReadRegistry(RegistryHive hive, RegistryView view, string subKey, string? valueName = null)
     {
         try
         {
             using RegistryKey root = RegistryKey.OpenBaseKey(hive, view);
             using RegistryKey? entry = root.OpenSubKey(subKey);
-            return entry?.GetValue(null) as string;
+            return entry?.GetValue(valueName) as string;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException)
         {
@@ -308,16 +476,18 @@ public static class HwpInstallations
 
     private static void AddCandidate(ICollection<string> candidates, string? command)
     {
-        if (command is null) return;
-        string path = Executable.Match(Environment.ExpandEnvironmentVariables(command).TrimStart()).Groups["path"].Value;
-        if (NormalizeAbsolutePath(path) is string executable &&
-            PathComparer.Equals(Path.GetFileName(executable), "Hwp.exe"))
-        {
-            candidates.Add(executable);
-        }
+        if (ParseExecutable(command) is string executable) candidates.Add(executable);
     }
 
-    private static void AddInstalledProducts(ICollection<string> candidates, RegistryHive hive, RegistryView view,
+    private static string? ParseExecutable(string? command)
+    {
+        if (command is null) return null;
+        string path = Executable.Match(Environment.ExpandEnvironmentVariables(command).TrimStart()).Groups["path"].Value;
+        return NormalizeAbsolutePath(path) is string executable &&
+            PathComparer.Equals(Path.GetFileName(executable), "Hwp.exe") ? executable : null;
+    }
+
+    private static void AddInstalledProducts(ICollection<string> candidates, Action<string> scanFolder, RegistryHive hive, RegistryView view,
         CancellationToken cancellationToken)
     {
         try
@@ -341,7 +511,7 @@ public static class HwpInstallations
                 if (product.GetValue("InstallLocation") is string location &&
                     NormalizeAbsolutePath(Environment.ExpandEnvironmentVariables(location).Trim().Trim('"')) is string path)
                 {
-                    AddInstallLocation(candidates, path, cancellationToken);
+                    scanFolder(path);
                 }
             }
         }
@@ -353,18 +523,21 @@ public static class HwpInstallations
     {
         cancellationToken.ThrowIfCancellationRequested();
         candidates.Add(Path.Combine(path, "Hwp.exe"));
-        candidates.Add(Path.Combine(path, "Bin", "Hwp.exe"));
-        foreach (string version in Directories(path, "HOffice*"))
-        {
-            candidates.Add(Path.Combine(version, "Bin", "Hwp.exe"));
-        }
+        AddOfficeLocation(path);
         foreach (string office in Directories(path, "Office*"))
         {
             cancellationToken.ThrowIfCancellationRequested();
+            AddOfficeLocation(office);
+        }
+
+        void AddOfficeLocation(string office)
+        {
+            candidates.Add(Path.Combine(office, "Bin", "Hwp.exe"));
             foreach (string version in Directories(office, "HOffice*"))
             {
                 candidates.Add(Path.Combine(version, "Bin", "Hwp.exe"));
             }
+            candidates.Add(Path.Combine(office, "WindowsDesktopOffice", "Bin", "Hwp.exe"));
         }
     }
 
@@ -379,7 +552,7 @@ public static class HwpInstallations
     private static string[] Directories(string root, string pattern)
     {
         try { return Directory.GetDirectories(root, pattern); }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return []; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException) { return []; }
     }
 
     private static bool IsExecutable(string path)

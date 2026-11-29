@@ -14,12 +14,16 @@ public enum RunningHangulState
 {
     /// <summary>실행 중인 한글이 없다.</summary>
     None,
-    /// <summary>실행 중인 한글 모두에 프로파일러가 로드돼 있다.</summary>
+    /// <summary>실행 중인 한글 모두에서 ReJIT 적용을 확인했다.</summary>
     AllHooked,
     /// <summary>프로파일러 없이 시작된 한글이 하나 이상 있다. 이 창으로 넘긴 문서는 HWPX로 저장될 수 있다.</summary>
     SomeUnhooked,
-    /// <summary>권한 등으로 모듈 목록을 읽지 못했다.</summary>
+    /// <summary>모듈 또는 ReJIT 적용 상태를 확인할 수 없다.</summary>
     Unknown,
+    /// <summary>지정한 경로와 다른 한글 실행 파일이 같은 Windows 세션에서 실행 중이다.</summary>
+    OtherInstallation,
+    /// <summary>프로파일러가 요청을 수락했고 첫 대상 메서드 컴파일을 기다리는 중이다.</summary>
+    Pending,
 }
 
 /// <summary>
@@ -56,22 +60,17 @@ public static class HangulProcesses
     private static readonly string[] HangulIdentityKeywords =
         ["Hancom", "HNC", "Haansoft", "한컴", "한글", "Hwp"];
 
-    private static string? TryGetMainModulePath(Process instance)
-    {
-        try { return instance.MainModule?.FileName; }
-        catch (Exception error) when (error is InvalidOperationException or Win32Exception or NotSupportedException)
-        {
-            return null;
-        }
-    }
-
     /// <summary>실행 중인 프로세스가 한글로 보이면 true. 알 수 없으면 true(fail-safe).</summary>
     internal static bool LooksLikeHangulInstance(Process instance) =>
-        LooksLikeHangulExecutable(TryGetMainModulePath(instance));
+        LooksLikeHangulExecutable(HwpInstallations.TryGetProcessPath(instance.Id));
 
-    public static RunningHangulState GetState() => GetState(ProfilerModuleName);
+    public static RunningHangulState GetState() => GetState(ProfilerModuleName, requireCompilation: true);
 
-    internal static RunningHangulState GetState(string profilerModuleName)
+    internal static RunningHangulState GetStateForPath(string path, int? targetToken = null) =>
+        GetState(ProfilerModuleName, path, targetToken, requireCompilation: targetToken is not null);
+
+    internal static RunningHangulState GetState(string profilerModuleName, string? selectedPath = null,
+        int? targetToken = null, bool requireCompilation = false)
     {
         int session;
         using (Process current = Process.GetCurrentProcess()) session = current.SessionId;
@@ -79,14 +78,19 @@ public static class HangulProcesses
         Process[] instances = Process.GetProcessesByName("Hwp");
         try
         {
-            bool any = false, unknown = false;
+            bool any = false, unknown = false, unhooked = false, pending = false;
             foreach (Process instance in instances)
             {
+                string? path = null;
                 try
                 {
                     if (instance.SessionId != session || instance.HasExited) continue;
                     // 같은 이름의 다른 프로그램은 한글 상태 판정에서 뺀다.
-                    if (!LooksLikeHangulExecutable(TryGetMainModulePath(instance))) continue;
+                    path = HwpInstallations.TryGetProcessPath(instance.Id);
+                    if (!LooksLikeHangulExecutable(path)) continue;
+                    if (selectedPath is not null && path is not null &&
+                        !string.Equals(path, selectedPath, StringComparison.OrdinalIgnoreCase))
+                        return RunningHangulState.OtherInstallation;
                 }
                 catch (Exception error) when (error is InvalidOperationException or Win32Exception)
                 {
@@ -95,12 +99,23 @@ public static class HangulProcesses
 
                 any = true;
                 bool? hooked = HasModule(instance.Id, profilerModuleName);
-                if (hooked == false) return RunningHangulState.SomeUnhooked;
-                if (hooked is null) unknown = true;
+                if (hooked == false) unhooked = true;
+                if (hooked is null || (selectedPath is not null && path is null)) unknown = true;
+                if (hooked == true && requireCompilation)
+                {
+                    int token = targetToken ?? (path is null ? null : HwpBuildInspector.Inspect(path).TargetToken)
+                        ?? SaveHookLauncher.DefaultTargetToken;
+                    RejitStatus status = RejitLog.ReadRunning(instance, token);
+                    if (status == RejitStatus.Failed) unhooked = true;
+                    else if (status == RejitStatus.RequestAccepted) pending = true;
+                    else if (status != RejitStatus.Applied) unknown = true;
+                }
             }
 
             if (!any) return RunningHangulState.None;
-            return unknown ? RunningHangulState.Unknown : RunningHangulState.AllHooked;
+            if (unhooked) return RunningHangulState.SomeUnhooked;
+            if (unknown) return RunningHangulState.Unknown;
+            return pending ? RunningHangulState.Pending : RunningHangulState.AllHooked;
         }
         finally
         {

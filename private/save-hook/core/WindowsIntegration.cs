@@ -10,6 +10,8 @@ using System.Runtime.InteropServices.ComTypes;
 using System.Runtime.Versioning;
 #endif
 using System.Security;
+using System.Security.Principal;
+using System.Threading;
 using System.Text;
 using Microsoft.Win32;
 
@@ -379,19 +381,28 @@ public static class WindowsIntegration
     }
 
     /// <summary>연동을 켜 둔 사용자에게서 풀린 연결을 다시 감싼다. 바꾼 것이 있으면 true.</summary>
-    public static bool RepairFileAssociation(string launcherExePath, string? settingsDirectory = null)
-    {
-        if (!NeedsAssociationRepair(launcherExePath, settingsDirectory)) return false;
-        EnableFileAssociation(launcherExePath, settingsDirectory);
-        return true;
-    }
+    public static bool RepairFileAssociation(string launcherExePath, string? settingsDirectory = null) =>
+        WithAssociationLock(() =>
+        {
+            if (!NeedsAssociationRepair(launcherExePath, settingsDirectory)) return false;
+            EnableAssociationCore(launcherExePath, settingsDirectory, null, null, null);
+            return true;
+        });
 
     public static void EnableFileAssociation(
         string launcherExePath,
         string? settingsDirectory = null,
         string? classesSubKeyPrefix = null,
         string? customProgId = null,
-        bool? hasExistingSystemMapping = null)
+        bool? hasExistingSystemMapping = null) =>
+        WithAssociationLock(() =>
+        {
+            EnableAssociationCore(launcherExePath, settingsDirectory, classesSubKeyPrefix, customProgId, hasExistingSystemMapping);
+            return true;
+        });
+
+    private static void EnableAssociationCore(string launcherExePath, string? settingsDirectory,
+        string? classesSubKeyPrefix, string? customProgId, bool? hasExistingSystemMapping)
     {
         string prefix = classesSubKeyPrefix ?? DefaultClassesPrefix;
         (string resolvedProgId, bool existingMapping) = ResolveHwpProgId();
@@ -425,29 +436,27 @@ public static class WindowsIntegration
         foreach (string progId in progIds)
         {
             string commandKeyPath = $@"{prefix}\{progId}\shell\open\command";
-            string? currentCommand = ReadUserKeyDefault(commandKeyPath);
+            using RegistryKey? oldCommand = Registry.CurrentUser.OpenSubKey(commandKeyPath);
+            string? currentCommand = oldCommand?.GetValue(null) as string;
             bool alreadyWrapped = currentCommand is not null && IsWrapperCommand(currentCommand);
 
             if (!alreadyWrapped && !backup.Any(entry => string.Equals(entry.ProgId, progId, StringComparison.OrdinalIgnoreCase)))
             {
-                bool createdExt = false;
-                // .hwp 연결이 아예 없는 PC에서만 첫 ProgId로 사용자 연결을 만든다.
-                if (!extensionHandled)
-                {
-                    extensionHandled = true;
-                    string extKeyPath = $@"{prefix}\.hwp";
-                    if (string.IsNullOrWhiteSpace(ReadUserKeyDefault(extKeyPath)))
-                    {
-                        using RegistryKey extKey = Registry.CurrentUser.CreateSubKey(extKeyPath)
-                            ?? throw new InvalidOperationException(".hwp 확장자 레지스트리 키를 만들 수 없습니다.");
-                        extKey.SetValue(null, progId, RegistryValueKind.String);
-                        createdExt = true;
-                    }
-                }
+                string extKeyPath = $@"{prefix}\.hwp";
+                using RegistryKey? extension = !extensionHandled ? Registry.CurrentUser.OpenSubKey(extKeyPath) : null;
+                bool createdExt = !extensionHandled && IsEmptyExtensionMapping(extension?.GetValue(null));
+                extensionHandled = true;
                 backup.Add(new AssociationBackup(progId, currentCommand, createdExt));
-                // 되돌리기 정보를 먼저 남긴 뒤 명령을 바꾼다. 중간에 실패해도 원래 명령을 잃지 않는다.
                 WriteAssociationBackup(backupFile, backup);
                 backupWritten = true;
+                if (createdExt)
+                    EnsureExtensionMapping(extKeyPath, progId);
+            }
+            else if (!extensionHandled && backup.Any(entry => entry.CreatedExtensionMapping &&
+                         string.Equals(entry.ProgId, progId, StringComparison.OrdinalIgnoreCase)))
+            {
+                EnsureExtensionMapping($@"{prefix}\.hwp", progId);
+                extensionHandled = true;
             }
 
             string? originalCommand = alreadyWrapped
@@ -472,7 +481,37 @@ public static class WindowsIntegration
     public static void DisableFileAssociation(
         string? settingsDirectory = null,
         string? classesSubKeyPrefix = null,
-        string? customProgId = null)
+        string? customProgId = null) =>
+        WithAssociationLock(() =>
+        {
+            DisableAssociationCore(settingsDirectory, classesSubKeyPrefix, customProgId);
+            return true;
+        });
+
+    private static T WithAssociationLock<T>(Func<T> operation)
+    {
+        using WindowsIdentity identity = WindowsIdentity.GetCurrent();
+        using var mutex = new Mutex(false, $@"Global\HwpSaveHook.Association.{identity.User?.Value}");
+        bool owns;
+        try { owns = mutex.WaitOne(TimeSpan.FromSeconds(5)); }
+        catch (AbandonedMutexException) { owns = true; }
+        if (!owns) throw new InvalidOperationException("다른 런처에서 문서 연결을 변경하는 중입니다.");
+        try { return operation(); }
+        finally { mutex.ReleaseMutex(); }
+    }
+
+    private static void EnsureExtensionMapping(string extKeyPath, string progId)
+    {
+        using RegistryKey key = Registry.CurrentUser.CreateSubKey(extKeyPath)
+            ?? throw new InvalidOperationException(".hwp 확장자 레지스트리 키를 만들 수 없습니다.");
+        if (IsEmptyExtensionMapping(key.GetValue(null)))
+            key.SetValue(null, progId, RegistryValueKind.String);
+    }
+
+    private static bool IsEmptyExtensionMapping(object? value) =>
+        value is null || (value is string text && string.IsNullOrWhiteSpace(text));
+
+    private static void DisableAssociationCore(string? settingsDirectory, string? classesSubKeyPrefix, string? customProgId)
     {
         string prefix = classesSubKeyPrefix ?? DefaultClassesPrefix;
         string backupFile = SaveHookSettings.GetAssociationBackupFilePath(settingsDirectory);
@@ -500,31 +539,31 @@ public static class WindowsIntegration
         foreach (AssociationBackup entry in targets)
         {
             string commandKeyPath = $@"{prefix}\{entry.ProgId}\shell\open\command";
-            string? current = ReadUserKeyDefault(commandKeyPath);
-            // 그 사이 다른 앱이 명령을 바꿨다면 그대로 둔다.
-            if (current is not null && !IsWrapperCommand(current)) continue;
-
-            if (entry.PreviousCommand is string previous)
+            using RegistryKey? command = Registry.CurrentUser.OpenSubKey(commandKeyPath);
+            string? current = command?.GetValue(null) as string;
+            // 바뀐 명령이나 기본 연결은 각각 현재 값의 소유권을 확인한다.
+            if (current is not null && IsWrapperCommand(current))
             {
-                using RegistryKey cmdKey = Registry.CurrentUser.CreateSubKey(commandKeyPath)
-                    ?? throw new InvalidOperationException("기존 파일 연결 레지스트리 키를 복원할 수 없습니다.");
-                cmdKey.SetValue(null, previous, RegistryValueKind.String);
-            }
-            else
-            {
-                DeleteKeyAndEmptyParents(prefix, entry.ProgId);
+                if (entry.PreviousCommand is string previous)
+                {
+                    using RegistryKey cmdKey = Registry.CurrentUser.OpenSubKey(commandKeyPath, writable: true)
+                        ?? throw new InvalidOperationException("기존 파일 연결 레지스트리 키를 복원할 수 없습니다.");
+                    cmdKey.SetValue(null, previous, RegistryValueKind.String);
+                }
+                else
+                {
+                    DeleteKeyAndEmptyParents(prefix, entry.ProgId);
+                }
             }
 
             if (entry.CreatedExtensionMapping)
-            {
-                TryDeleteDefaultAndEmptyKey($@"{prefix}\.hwp");
-            }
+                DeleteOwnedDefault($@"{prefix}\.hwp", entry.ProgId);
         }
 
-        if (File.Exists(backupFile))
-        {
-            File.Delete(backupFile);
-        }
+        List<AssociationBackup> remaining = customProgId is null ? [] : backup.Where(entry =>
+            !string.Equals(entry.ProgId, customProgId, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (remaining.Count > 0) WriteAssociationBackup(backupFile, remaining);
+        else File.Delete(backupFile);
 
         if (classesSubKeyPrefix is null)
         {
@@ -609,37 +648,27 @@ public static class WindowsIntegration
             $@"{prefix}\{progId}",
         ];
 
-        for (int i = 0; i < hierarchy.Length; i++)
+        using (RegistryKey? command = Registry.CurrentUser.OpenSubKey(hierarchy[0], writable: true))
         {
-            string keyPath = hierarchy[i];
-            if (i == 0)
-            {
-                try { Registry.CurrentUser.DeleteSubKeyTree(keyPath, throwOnMissingSubKey: false); }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException) { }
-                continue;
-            }
-
+            if (command?.GetValue(null) is string current && IsWrapperCommand(current))
+                command.DeleteValue("", throwOnMissingValue: false);
+        }
+        foreach (string keyPath in hierarchy)
+        {
             if (!IsRegistryKeyEmpty(keyPath)) break;
-            try { Registry.CurrentUser.DeleteSubKey(keyPath, throwOnMissingSubKey: false); }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException) { break; }
+            Registry.CurrentUser.DeleteSubKey(keyPath, throwOnMissingSubKey: false);
         }
     }
 
-    private static void TryDeleteDefaultAndEmptyKey(string keyPath)
+    private static void DeleteOwnedDefault(string keyPath, string progId)
     {
-        try
-        {
-            using (RegistryKey? key = Registry.CurrentUser.OpenSubKey(keyPath, writable: true))
-            {
-                if (key is null) return;
-                key.DeleteValue("", throwOnMissingValue: false);
-            }
-            if (IsRegistryKeyEmpty(keyPath))
-            {
-                Registry.CurrentUser.DeleteSubKey(keyPath, throwOnMissingSubKey: false);
-            }
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException) { }
+        using RegistryKey? key = Registry.CurrentUser.OpenSubKey(keyPath, writable: true);
+        if (key?.GetValue(null) is not string current || !string.Equals(current, progId, StringComparison.OrdinalIgnoreCase))
+            return;
+        key.DeleteValue("", throwOnMissingValue: false);
+        bool empty = key.ValueCount == 0 && key.SubKeyCount == 0;
+        key.Close();
+        if (empty) Registry.CurrentUser.DeleteSubKey(keyPath, throwOnMissingSubKey: false);
     }
 
     private static bool IsRegistryKeyEmpty(string keyPath)
@@ -719,7 +748,8 @@ public static class WindowsIntegration
             }
             if (!string.IsNullOrWhiteSpace(progId)) entries.Add(new AssociationBackup(progId!, previousCommand, createdExt));
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException) { }
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
         return entries;
     }
 

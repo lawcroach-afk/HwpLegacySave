@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
 using System.Security;
 using System.Text;
 
@@ -13,7 +15,7 @@ public enum SavedFileKind
 {
     /// <summary>HWP·HWPX로 보이지 않거나 읽지 못했다.</summary>
     Unknown,
-    /// <summary>CFB 매직으로 HWP 후보로 보인다.</summary>
+    /// <summary>CFB의 FileHeader와 DocInfo에서 HWP 5.0 계열 구조를 확인했다.</summary>
     HwpCandidate,
     /// <summary>mimetype·핵심 항목으로 HWPX 후보로 보인다.</summary>
     HwpxCandidate,
@@ -30,6 +32,8 @@ public sealed record SavedFileCheck(SavedFileKind Kind, string Note);
 public static class SavedFileInspector
 {
     private static readonly byte[] CfbMagic = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    private const uint ShareDenyWrite = 0x20;
+    internal const uint ShareExclusive = 0x10;
 
     public static SavedFileCheck Inspect(string path)
     {
@@ -54,8 +58,7 @@ public static class SavedFileInspector
 
             if (head.SequenceEqual(CfbMagic))
             {
-                return new SavedFileCheck(SavedFileKind.HwpCandidate,
-                    "선택한 파일은 HWP 후보 형식(CFB)으로 저장됐습니다. 문서 내용은 한글에서 직접 확인하세요.");
+                return InspectCompoundFile(path);
             }
 
             bool isZip = (head[2] == 0x03 && head[3] == 0x04) ||
@@ -72,6 +75,61 @@ public static class SavedFileInspector
                                       or ArgumentException or NotSupportedException)
         {
             return Unknown($"파일을 읽지 못했습니다. {error.Message}");
+        }
+    }
+
+    private static SavedFileCheck InspectCompoundFile(string path)
+    {
+        const int shareViolation = unchecked((int)0x80030020);
+        int result = StgOpenStorage(path, IntPtr.Zero, ShareDenyWrite, IntPtr.Zero, 0, out ICompoundStorage? storage);
+        if (result == shareViolation)
+            return Unknown("문서가 열려 있습니다. 한글에서 문서를 닫은 뒤 형식을 다시 확인하세요.");
+        if (result < 0 || storage is null)
+            return Unknown("복합 문서 컨테이너를 열 수 없습니다.");
+
+        try
+        {
+            if (storage.OpenStream("FileHeader", IntPtr.Zero, ShareExclusive, 0, out IStream? header) < 0 ||
+                header is null)
+                return Unknown("HWP 파일 헤더가 없습니다.");
+            try
+            {
+                var bytes = new byte[256];
+                header.Stat(out var stat, 1); // STATFLAG_NONAME
+                if (stat.cbSize != bytes.Length)
+                    return Unknown("HWP 파일 헤더 길이가 올바르지 않습니다.");
+                header.Read(bytes, bytes.Length, IntPtr.Zero);
+                if (Encoding.ASCII.GetString(bytes, 0, 32).TrimEnd('\0') != "HWP Document File" || bytes[35] != 5)
+                    return Unknown("HWP 5 형식의 서명 또는 버전이 아닙니다.");
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(header);
+            }
+
+            if (storage.OpenStream("DocInfo", IntPtr.Zero, ShareExclusive, 0, out IStream? docInfo) < 0 ||
+                docInfo is null)
+                return Unknown("HWP 문서 정보 스트림이 없습니다.");
+            try
+            {
+                docInfo.Stat(out var stat, 1);
+                return stat.cbSize > 0
+                    ? new SavedFileCheck(SavedFileKind.HwpCandidate,
+                        "HWP 5 형식 구조를 확인했습니다. 문서 내용은 한글에서 직접 확인하세요.")
+                    : Unknown("HWP 문서 정보 스트림이 비어 있습니다.");
+            }
+            finally
+            {
+                Marshal.ReleaseComObject(docInfo);
+            }
+        }
+        catch (COMException error)
+        {
+            return Unknown($"HWP 파일 구조를 읽을 수 없습니다 (0x{error.HResult:X8}).");
+        }
+        finally
+        {
+            Marshal.ReleaseComObject(storage);
         }
     }
 
@@ -115,4 +173,21 @@ public static class SavedFileInspector
     }
 
     private static SavedFileCheck Unknown(string note) => new(SavedFileKind.Unknown, note);
+
+    [DllImport("ole32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int StgOpenStorage(string name, IntPtr priority, uint mode, IntPtr exclude, uint reserved,
+        [MarshalAs(UnmanagedType.Interface)] out ICompoundStorage? storage);
+}
+
+// IStorage의 처음 두 메서드 순서대로 선언한다.
+[ComImport, Guid("0000000B-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface ICompoundStorage
+{
+    [PreserveSig]
+    int CreateStream([MarshalAs(UnmanagedType.LPWStr)] string name, uint mode, uint reserved1, uint reserved2,
+        [MarshalAs(UnmanagedType.Interface)] out IStream stream);
+
+    [PreserveSig]
+    int OpenStream([MarshalAs(UnmanagedType.LPWStr)] string name, IntPtr reserved1, uint mode, uint reserved2,
+        [MarshalAs(UnmanagedType.Interface)] out IStream? stream);
 }

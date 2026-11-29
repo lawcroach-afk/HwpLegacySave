@@ -1,8 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
+using System.Reflection;
+using System.Threading;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security;
 using System.Security.Cryptography;
@@ -27,6 +31,15 @@ using HwpSaveHook.Launcher;
 //   --allow-compatible      검증되지 않았지만 대상 메서드 구조가 같은 빌드에도 후킹(실험)
 //   -- <args...>            이후 인자는 Hwp.exe에 그대로 전달
 
+if (args.Length > 0 && args[0] == "--export-worker")
+{
+    int result = 1;
+    var sta = new Thread(() => result = HwpxExport.RunWorker(args));
+    sta.SetApartmentState(ApartmentState.STA);
+    sta.Start();
+    sta.Join();
+    return result;
+}
 return LauncherCli.Run(args);
 
 [SupportedOSPlatform("windows")]
@@ -34,8 +47,9 @@ internal static class LauncherCli
 {
     private const string Usage =
         "Usage: hwp-save-hook plan|launch [--hwp PATH] [--profiler DLL] [--expected-sha256 HEX] [--clr auto|netfx|core] [--force-no-hook] [--allow-compatible] [-- HWP_ARGS...]\n" +
-        "       hwp-save-hook inspect [--hwp PATH]\n" +
+        "       hwp-save-hook inspect [--hwp EXE_OR_SHORTCUT_OR_FOLDER]\n" +
         "       hwp-save-hook list\n" +
+        "       hwp-save-hook export-hwp INPUT.hwpx OUTPUT.hwp\n" +
         "       hwp-save-hook update-keygen --private-key-out FILE\n" +
         "       hwp-save-hook update-sign --version V --artifact ZIP --url URL --out FILE [--private-key-env NAME] [--expires-in-days N]";
 
@@ -50,6 +64,7 @@ internal static class LauncherCli
         string command = args[0];
         if (command is "update-keygen" or "update-sign") return UpdateCommands.Run(command, args[1..]);
         if (command == "list") return ListInstallations();
+        if (command == "export-hwp") return ExportHwp(args);
         if (command is not ("plan" or "launch" or "inspect"))
         {
             Console.Error.WriteLine(Usage);
@@ -172,6 +187,11 @@ internal static class LauncherCli
         try
         {
             string? log = plan.Hooked ? RejitLog.NewPath() : null;
+            // PowerShell can pass inheritable pipe handles for this CLI's standard streams.
+            // Prevent the editor from keeping those outer pipes open after the CLI exits.
+            const uint inheritFlag = 1;
+            foreach (int stream in new[] { -10, -11, -12 })
+                SetHandleInformation(GetStdHandle(stream), inheritFlag, 0);
             using var process = SaveHookLauncher.Launch(plan, hwpArgs, log);
             output["pid"] = process.Id;
             output["status"] = "launched";
@@ -225,14 +245,72 @@ internal static class LauncherCli
         }
     }
 
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetStdHandle(int standardHandle);
+
+    [DllImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
+
+    private static int ExportHwp(string[] args)
+    {
+        if (args.Length != 3)
+        {
+            Console.Error.WriteLine("Usage: hwp-save-hook export-hwp INPUT.hwpx OUTPUT.hwp");
+            return 2;
+        }
+
+        try
+        {
+            using var cancellation = new CancellationTokenSource();
+            ConsoleCancelEventHandler cancel = (_, e) =>
+            {
+                e.Cancel = true;
+                cancellation.Cancel();
+            };
+            Console.CancelKeyPress += cancel;
+            try
+            {
+                string host = Environment.ProcessPath ?? throw new InvalidOperationException("Cannot find CLI executable.");
+                var worker = new ProcessStartInfo(host);
+                if (string.Equals(Path.GetFileNameWithoutExtension(host), "dotnet", StringComparison.OrdinalIgnoreCase))
+                    worker.ArgumentList.Add(Assembly.GetExecutingAssembly().Location);
+                string? version = HwpxExport.ExportAsync(args[1], args[2], worker, cancellation.Token).GetAwaiter().GetResult();
+                Console.Error.WriteLine(version is null ? "Hancom automation version unavailable." : $"Hancom automation {version}");
+            }
+            finally { Console.CancelKeyPress -= cancel; }
+            Console.WriteLine(Path.GetFullPath(args[2]));
+            return 0;
+        }
+        catch (OperationCanceledException)
+        {
+            Console.Error.WriteLine("Export cancelled.");
+            return 130;
+        }
+        catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException
+                                      or InvalidDataException or InvalidOperationException or NotSupportedException
+                                      or SecurityException or Win32Exception)
+        {
+            Console.Error.WriteLine(error.Message);
+            return 1;
+        }
+    }
+
     /// <summary>이 PC에서 찾은 한글 설치본을 모두 나열하고, 자동 선택될 설치본을 표시한다.</summary>
     private static int ListInstallations()
     {
         try
         {
-            var (all, preferred) = HwpInstallations.InspectWithTimeoutAsync(token =>
-                (HwpInstallations.FindAll(token), HwpInstallations.FindPreferred(cancellationToken: token)),
-                TimeSpan.FromSeconds(20)).GetAwaiter().GetResult();
+            string? configuredPath = SaveHookSettings.ReadSelectedPathRaw();
+            var (all, preferred, configured) = HwpInstallations.InspectWithTimeoutAsync(token =>
+            {
+                var paths = HwpInstallations.FindAll(token);
+                string? automatic = HwpInstallations.ChoosePreferred(paths, token);
+                string? manual = configuredPath is null ? null : HwpInstallations.TryValidateSavedPath(configuredPath, token);
+                if (manual is not null && !paths.Contains(manual, StringComparer.OrdinalIgnoreCase))
+                    paths = paths.Concat(new[] { manual }).ToArray();
+                return (paths, automatic, manual);
+            }, TimeSpan.FromSeconds(20)).GetAwaiter().GetResult();
             var items = new JsonArray();
             foreach (string path in all)
             {
@@ -243,14 +321,34 @@ internal static class LauncherCli
                 {
                     ["hwp"] = path,
                     ["selected"] = string.Equals(path, preferred, StringComparison.OrdinalIgnoreCase),
+                    ["manuallySelected"] = string.Equals(path, configured, StringComparison.OrdinalIgnoreCase),
                     ["product"] = known?.Product ?? build.ProductName,
                     ["fileVersion"] = build.FileVersion,
                     ["verified"] = known is not null,
                     ["kind"] = build.Kind.ToString().ToLowerInvariant(),
                     ["compatible"] = build.HasCompatibleTarget,
+                    ["reason"] = known is not null ? "build-hash-match" :
+                        SaveHookLauncher.EvaluateStructure(build, hash, allowCompatible: false).Reason,
+                    ["error"] = build.Error,
                 });
             }
-            WriteJson(new JsonObject { ["count"] = all.Count, ["installations"] = items });
+            var automation = new JsonObject();
+            foreach (var (view, path) in HwpInstallations.GetAutomationServers())
+            {
+                automation[view.ToString()] = new JsonObject
+                {
+                    ["hwp"] = path,
+                    ["exists"] = File.Exists(path),
+                };
+            }
+            WriteJson(new JsonObject
+            {
+                ["count"] = all.Count,
+                ["configuredPath"] = configuredPath,
+                ["configuredPathUsable"] = configuredPath is null ? null : JsonValue.Create(configured is not null),
+                ["installations"] = items,
+                ["automation"] = automation,
+            });
             return all.Count == 0 ? 3 : 0;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException or TimeoutException
@@ -272,7 +370,7 @@ internal static class LauncherCli
                 .GetAwaiter().GetResult();
         }
         catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException
-                                      or SecurityException or TimeoutException)
+                                      or NotSupportedException or SecurityException or TimeoutException)
         {
             Console.Error.WriteLine(error.Message);
             return 2;

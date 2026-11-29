@@ -13,17 +13,54 @@ public partial class App : Application
 {
     private async void App_Startup(object sender, StartupEventArgs e)
     {
-        if (e.Args.Length > 0 && e.Args[0] == "--smoke")
+        if (e.Args.Length > 0 && e.Args[0] == "--export-worker")
         {
-            // 업데이트 교체 직후 새 버전이 시작되고 필수 파일이 있는지만 확인한다. 창을 띄우지 않는다.
-            Shutdown(File.Exists(SaveHookLauncher.DefaultProfilerPath) ? 0 : 1);
+            Shutdown(HwpxExport.RunWorker(e.Args));
             return;
         }
 
-        if (e.Args.Length > 0 && e.Args[0] == "--apply-update")
+        if (e.Args.Length > 0 && e.Args[0] == "--smoke")
+        {
+            try
+            {
+                string directory = AppDomain.CurrentDomain.BaseDirectory;
+                if (!UpdateInstaller.CheckRuntimeFiles(directory))
+                {
+                    Shutdown(1);
+                    return;
+                }
+                _ = new MainWindow(smoke: true);
+                Shutdown(0);
+            }
+            catch (Exception)
+            {
+                Shutdown(1);
+            }
+            return;
+        }
+
+        if (e.Args.Length > 0 && e.Args[0] is "--apply-update" or "--recover-update")
         {
             ShutdownMode = ShutdownMode.OnExplicitShutdown;
             Shutdown(await Task.Run(() => ApplyUpdate(e.Args)));
+            return;
+        }
+
+        string launcher = WindowsIntegration.GetCurrentLauncherExecutablePath();
+        if (!UpdateInstaller.CanRelaunch(Path.GetDirectoryName(launcher)!))
+        {
+            try
+            {
+                using Process helper = UpdateInstaller.LaunchRecoveryHelper(launcher, e.Args);
+                Shutdown(0);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+                                          System.ComponentModel.Win32Exception or InvalidOperationException)
+            {
+                MessageBox.Show($"중단된 업데이트를 복구하지 못했습니다.\n{error.Message}", Title,
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+                Shutdown(1);
+            }
             return;
         }
 
@@ -51,21 +88,35 @@ public partial class App : Application
             return index >= 0 && index + 1 < args.Length ? args[index + 1] : null;
         }
 
-        string? payload = Value("--payload");
         string? installDir = Value("--install-dir");
-        if (payload is null || installDir is null ||
-            !int.TryParse(Value("--parent-pid"), NumberStyles.None, CultureInfo.InvariantCulture, out int parent))
+        if (installDir is null ||
+            !int.TryParse(Value("--parent-pid"), NumberStyles.None, CultureInfo.InvariantCulture, out int parent) ||
+            !long.TryParse(Value("--parent-start"), NumberStyles.None, CultureInfo.InvariantCulture, out long parentStart))
         {
             return 2;
         }
 
-        UpdateResult result = UpdateInstaller.Apply(payload, installDir, parent, SaveHookLauncher.IsHangulRunningInSession);
-        if (args.Contains("--relaunch"))
+        string helper = WindowsIntegration.GetCurrentLauncherExecutablePath();
+        bool recovering = args[0] == "--recover-update";
+        UpdateResult result = recovering
+            ? UpdateInstaller.RecoverAfterParentExit(helper, installDir, parent, parentStart)
+            : UpdateInstaller.Apply(helper, installDir, parent, parentStart, SaveHookLauncher.IsHangulRunningInSession);
+        if (result.Status is "failed" or "recovery-required")
+        {
+            MessageBox.Show(result.Message ?? "업데이트를 완료하지 못했습니다.", Title,
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        if (args.Contains("--relaunch") && result.Status is ("applied" or "rolled-back" or "recovered") &&
+            UpdateInstaller.CanRelaunch(installDir))
         {
             string launcher = Path.Combine(installDir, "HwpSaveHook.exe");
             try
             {
-                using Process? restarted = Process.Start(new ProcessStartInfo(launcher) { UseShellExecute = false, WorkingDirectory = installDir });
+                int forwarded = Array.IndexOf(args, "--forward");
+                string arguments = forwarded < 0 ? "" :
+                    string.Join(" ", args.Skip(forwarded + 1).Select(UpdateInstaller.QuoteArgument));
+                using Process? restarted = Process.Start(new ProcessStartInfo(launcher, arguments)
+                    { UseShellExecute = false, WorkingDirectory = installDir });
             }
             catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
             {
@@ -73,7 +124,7 @@ public partial class App : Application
                     "한글 HWP 저장 런처", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
-        return result.Status == "applied" ? 0 : 1;
+        return result.Status is "applied" or "recovered" || (recovering && result.Status == "rolled-back") ? 0 : 1;
     }
 
     private const string Title = "한글 HWP 저장 런처";
@@ -85,20 +136,8 @@ public partial class App : Application
             // 한컴 업데이트나 기본 앱 변경으로 풀린 한글 문서 연결을 다시 감싼다(연동을 켠 사용자만).
             await Task.Run(TryRepairAssociation);
 
-            string? hwpPath = await HwpInstallations.InspectWithTimeoutAsync(token =>
-            {
-                // 직접 지정 → 마지막 자동 탐지 → 전체 탐지 순서. 매번 전체 탐지를 하면
-                // 절전 중인 드라이브 등 때문에 시간이 초과돼 더블클릭이 실패할 수 있다.
-                foreach (string? stored in new[] { SaveHookSettings.ReadSelectedPathRaw(), SaveHookSettings.ReadDetectedPathRaw() })
-                {
-                    if (stored is null) continue;
-                    string? validated = TryValidate(stored, token);
-                    if (validated is not null) return validated;
-                }
-                string? found = HwpInstallations.FindPreferred(cancellationToken: token);
-                SaveHookSettings.TryWriteDetectedPath(found);
-                return found;
-            }, TimeSpan.FromSeconds(15));
+            string? hwpPath = await HwpInstallations.InspectWithTimeoutAsync(
+                token => HwpInstallations.ResolveLaunchPath(token), TimeSpan.FromSeconds(15));
 
             if (hwpPath is null)
             {
@@ -120,6 +159,17 @@ public partial class App : Application
                 forceRunWithoutHook: !useHook,
                 allowCompatible: SaveHookSettings.ReadCompatibleEnabled());
 
+            RunningHangulState running = await Task.Run(() => HangulProcesses.GetStateForPath(plan.HwpPath,
+                plan.Hooked ? plan.TargetToken : null));
+            RunningHangulState? approvedUnverifiedState = null;
+            if (running == RunningHangulState.OtherInstallation)
+            {
+                MessageBox.Show(
+                    "선택한 경로와 다른 한글이 실행 중입니다.\n열린 문서를 저장하고 한글을 모두 닫은 뒤 다시 여세요.",
+                    Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+                return 0;
+            }
+
             if (useHook && !plan.Hooked)
             {
                 // 예: 한컴 자동 업데이트로 Hwp.exe 빌드가 바뀐 경우. 조용히 일반 모드로 열면 HWPX로 저장된다.
@@ -131,22 +181,39 @@ public partial class App : Application
                     Title, MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel);
                 if (answer != MessageBoxResult.OK) return 0;
             }
-            else if (plan.Hooked && HangulProcesses.GetState() == RunningHangulState.SomeUnhooked)
+            else if (plan.Hooked && running is RunningHangulState.SomeUnhooked or RunningHangulState.Unknown)
             {
-                // 한글은 실행 중인 창으로 문서를 넘긴다. 그 창이 프로파일러 없이 시작됐다면 저장이 HWPX로 바뀐다.
+                string reason = running == RunningHangulState.SomeUnhooked
+                    ? "이미 실행 중인 한글에 HWP 저장 모드를 적용하지 못했습니다."
+                    : "이미 실행 중인 한글에 HWP 저장 모드가 적용됐는지 확인할 수 없습니다.";
                 MessageBoxResult answer = MessageBox.Show(
-                    "이미 실행 중인 한글이 HWP 저장 모드 없이 시작됐습니다.\n" +
-                    "(시작 메뉴·작업 표시줄이나 다른 프로그램으로 한글을 먼저 연 경우입니다.)\n\n" +
-                    "이 문서는 그 한글 창에서 열리므로 저장하면 HWPX(.hwpx)로 바뀔 수 있습니다.\n\n" +
-                    "[예] 그래도 그 창에서 열기\n" +
-                    "[아니요] 열지 않기 — 열린 문서를 저장하고 한글을 모두 닫은 뒤 다시 열면 HWP 저장 모드가 적용됩니다.",
+                    $"{reason}\n그 한글 창에서 문서를 저장하면 HWPX(.hwpx)로 바뀔 수 있습니다. 그래도 문서를 열까요?",
                     Title, MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
                 if (answer != MessageBoxResult.Yes) return 0;
+                approvedUnverifiedState = running;
             }
 
             string? log = plan.Hooked ? RejitLog.NewPath() : null;
-            TransparentLaunchResult result = SaveHookLauncher.LaunchTransparent(plan, forwardedArgs, profilerLog: log);
-            result.Process.Dispose();
+            TransparentLaunchResult result = await Task.Run(() =>
+                SaveHookLauncher.LaunchTransparent(plan, forwardedArgs, log, approvedUnverifiedState));
+            using Process child = result.Process;
+            if (log is not null)
+            {
+                RejitStatus status = await RejitLog.WaitAsync(child, log, waitForCompilation: false,
+                    TimeSpan.FromSeconds(12), targetToken: plan.TargetToken);
+                if (status is RejitStatus.NotObserved or RejitStatus.ProcessExited or RejitStatus.Failed)
+                {
+                    RunningHangulState final = await Task.Run(() => HangulProcesses.GetStateForPath(plan.HwpPath, plan.TargetToken));
+                    bool forwarded = status == RejitStatus.ProcessExited &&
+                        (final is RunningHangulState.AllHooked or RunningHangulState.Pending || final == approvedUnverifiedState);
+                    if (!forwarded)
+                    {
+                        MessageBox.Show("열린 한글에 HWP 저장 모드를 적용했는지 확인할 수 없습니다. 저장한 파일의 확장자와 형식을 확인해 주세요.",
+                            Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+                        return 5;
+                    }
+                }
+            }
             return 0;
         }
         catch (TimeoutException)
@@ -166,16 +233,6 @@ public partial class App : Application
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
             return 1;
-        }
-    }
-
-    private static string? TryValidate(string stored, System.Threading.CancellationToken token)
-    {
-        try { return HwpInstallations.FindPreferred(stored, token); }
-        catch (Exception error) when (error is ArgumentException or IOException or NotSupportedException
-                                      or UnauthorizedAccessException or System.Security.SecurityException)
-        {
-            return null;
         }
     }
 

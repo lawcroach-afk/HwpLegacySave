@@ -332,36 +332,57 @@ public static class SaveHookLauncher
     /// <summary>
     /// 투명 래퍼(--open)용 실행. 후킹 계획이면 한글 실행 여부와 관계없이 프로파일러를 연결한다.
     /// 한글이 이미 실행 중이면 새 프로세스는 문서를 기존 창으로 넘기고 바로 끝난다(약 0.3초 추가).
-    /// 기존 창이 아직 준비되지 않아 새 프로세스가 독립 인스턴스로 남거나(동시 더블클릭 등),
-    /// 뮤텍스 대기가 시간 초과된 경우에도 훅 없는 한글이 생기지 않게 한다.
+    /// 기존 창이 아직 준비되지 않아 새 프로세스가 독립 인스턴스로 남더라도 저장 모드를 적용한다.
+    /// 시작이나 내보내기가 진행 중이면 같은 뮤텍스로 대기하고, 실행 직전에 설치 경로를 확인한다.
     /// </summary>
     public static TransparentLaunchResult LaunchTransparent(
-        LaunchPlan plan, IEnumerable<string>? hwpArguments = null, string? profilerLog = null) =>
+        LaunchPlan plan, IEnumerable<string>? hwpArguments = null, string? profilerLog = null,
+        RunningHangulState? approvedUnverifiedState = null) =>
         LaunchTransparentCore(plan, hwpArguments, profilerLog,
-            startInfo => Process.Start(startInfo) ?? throw new InvalidOperationException($"Failed to start {plan.HwpPath}."));
+            startInfo => Process.Start(startInfo) ?? throw new InvalidOperationException($"Failed to start {plan.HwpPath}."),
+            beforeStart: () =>
+            {
+                RunningHangulState current = HangulProcesses.GetStateForPath(plan.HwpPath,
+                    plan.Hooked ? plan.TargetToken : null);
+                ValidateTransparentState(plan.Hooked, current, approvedUnverifiedState);
+            });
+
+    internal static void ValidateTransparentState(bool hooked, RunningHangulState current,
+        RunningHangulState? approvedUnverifiedState)
+    {
+        if (current == RunningHangulState.OtherInstallation)
+            throw new HangulAlreadyRunningException("다른 경로의 한글이 실행 중입니다. 문서를 저장하고 한글을 모두 닫은 뒤 다시 여세요.");
+        if (hooked && current is RunningHangulState.SomeUnhooked or RunningHangulState.Unknown &&
+            current != approvedUnverifiedState)
+            throw new HangulAlreadyRunningException("한글의 HWP 저장 모드 상태가 바뀌었습니다. 파일을 다시 열어 현재 상태를 확인해 주세요.");
+    }
 
     internal static TransparentLaunchResult LaunchTransparentCore(
         LaunchPlan plan,
         IEnumerable<string>? hwpArguments,
         string? profilerLog,
         Func<ProcessStartInfo, Process> startProcess,
-        string mutexName = @"Local\HwpSaveHook.Launch")
+        string mutexName = @"Local\HwpSaveHook.Launch",
+        Action? beforeStart = null,
+        TimeSpan? mutexTimeout = null)
     {
         using var mutex = new Mutex(false, mutexName);
         bool ownsMutex;
-        try { ownsMutex = mutex.WaitOne(TimeSpan.FromSeconds(5)); }
+        try { ownsMutex = mutex.WaitOne(mutexTimeout ?? TimeSpan.FromSeconds(5)); }
         catch (AbandonedMutexException) { ownsMutex = true; }
+        if (!ownsMutex)
+            throw new HangulAlreadyRunningException("한글 시작 또는 HWP 내보내기가 진행 중입니다. 작업이 끝난 뒤 문서를 다시 열어 주세요.");
 
         try
         {
-            // 동시에 열린 문서들이 차례로 한글에 전달되도록 뮤텍스로 직렬화만 한다.
+            beforeStart?.Invoke();
             bool attachProfiler = plan.Hooked;
             ProcessStartInfo startInfo = CreateStartInfo(plan, attachProfiler, hwpArguments, profilerLog);
             return new TransparentLaunchResult(startProcess(startInfo), attachProfiler);
         }
         finally
         {
-            if (ownsMutex) mutex.ReleaseMutex();
+            mutex.ReleaseMutex();
         }
     }
 
