@@ -1,0 +1,85 @@
+name: Renew update manifest
+
+# updates/latest.json의 expires_at은 서명 시점부터 1년이다. 릴리스가 오래 없으면 모든 설치본이
+# "매니페스트가 만료됐습니다"를 표시하고 자동 업데이트가 멈춘다. 만료 90일 전부터 같은 릴리스 ZIP을
+# 다시 내려받아 해시를 확인하고, 만료 시각만 새로 서명해 main에 게시한다.
+# 필요한 저장소 Secret: HWPSAVEHOOK_UPDATE_PRIVATE_KEY
+
+on:
+  schedule:
+    - cron: "17 3 1 * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "만료까지 90일 넘게 남아도 다시 서명"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-manifest-publication
+  cancel-in-progress: false
+
+jobs:
+  renew:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+      HWPSAVEHOOK_UPDATE_PRIVATE_KEY: ${{ secrets.HWPSAVEHOOK_UPDATE_PRIVATE_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Check expiry
+        id: check
+        shell: pwsh
+        run: |
+          $manifest = Get-Content updates/latest.json -Raw | ConvertFrom-Json
+          $expires = [DateTimeOffset]::Parse($manifest.expires_at, [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::AssumeUniversal)
+          $days = ($expires - [DateTimeOffset]::UtcNow).TotalDays
+          Write-Host "Manifest $($manifest.version) expires in $([math]::Floor($days)) days."
+          $renew = ($days -lt 90) -or ('${{ inputs.force }}' -eq 'true')
+          "renew=$($renew.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - uses: actions/setup-dotnet@v6
+        if: steps.check.outputs.renew == 'true'
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Re-sign the published artifact
+        if: steps.check.outputs.renew == 'true'
+        shell: pwsh
+        run: |
+          if (-not $env:HWPSAVEHOOK_UPDATE_PRIVATE_KEY) { throw "HWPSAVEHOOK_UPDATE_PRIVATE_KEY secret is required" }
+          $manifest = Get-Content updates/latest.json -Raw | ConvertFrom-Json
+          if (-not $manifest.artifact_url.StartsWith('https://github.com/${{ github.repository }}/releases/download/')) {
+            throw "Unexpected artifact URL: $($manifest.artifact_url)"
+          }
+          $zip = Join-Path $env:RUNNER_TEMP 'HwpSaveHook-win-x64.zip'
+          Invoke-WebRequest -Uri $manifest.artifact_url -OutFile $zip
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+          if ($hash -ne $manifest.sha256) { throw "Release ZIP hash $hash does not match manifest $($manifest.sha256)" }
+          dotnet build private/save-hook/launcher/HwpSaveHook.Launcher.csproj -c Release -r win-x64
+          if ($LASTEXITCODE -ne 0) { throw "CLI build failed ($LASTEXITCODE)" }
+          $cli = 'private/save-hook/launcher/bin/Release/net10.0-windows/win-x64/hwp-save-hook.dll'
+          dotnet $cli update-sign --version $manifest.version --artifact $zip --url $manifest.artifact_url --out updates/latest.json
+          if ($LASTEXITCODE -ne 0) { throw "Manifest signing failed ($LASTEXITCODE)" }
+
+      - name: Publish renewed manifest on main
+        if: steps.check.outputs.renew == 'true'
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add updates/latest.json
+          git diff --cached --quiet
+          if ($LASTEXITCODE -eq 0) { exit 0 }
+          git commit -m "chore: renew update manifest expiry [skip ci]"
+          git pull --rebase origin main
+          git push origin HEAD:main

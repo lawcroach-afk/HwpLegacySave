@@ -360,6 +360,16 @@ public static class UpdateInstaller
 
     public static bool CanRelaunch(string directory) => !UpdateTransaction.HasPendingRecovery(directory);
 
+    /// <summary>
+    /// 시작할 때 부담 없는 정리를 한다. 커밋 후 남은 설치 폴더의 작업 폴더와 7일이 지난 업데이트·복구 도우미 폴더.
+    /// 실패해도 실행에는 영향이 없다.
+    /// </summary>
+    public static void CleanupAfterStart(string installDirectory)
+    {
+        UpdateTransaction.CleanupCommitted(installDirectory);
+        if (Directory.Exists(StagingRoot)) PruneStaging(StagingRoot, DateTime.UtcNow);
+    }
+
     public static Process LaunchRecoveryHelper(string launcher, string[] forwardedArgs)
     {
         string work = Path.Combine(StagingRoot, "recovery-" + Guid.NewGuid().ToString("N"));
@@ -401,10 +411,16 @@ public static class UpdateInstaller
             WriteResult(directory, result);
             return result;
         }
+        catch (HangulAlreadyRunningException error)
+        {
+            return new UpdateResult("recovery-required", null,
+                $"중단된 업데이트를 복구하려면 한글을 모두 닫아야 합니다. {error.Message}");
+        }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException or
                                       InvalidOperationException or InvalidDataException or TimeoutException or Win32Exception)
         {
-            return new UpdateResult("recovery-required", null, error.Message);
+            return new UpdateResult("recovery-required", null,
+                $"{error.Message}\n복구 작업 폴더 {UpdateTransaction.WorkPath(directory)}");
         }
     }
 

@@ -317,13 +317,20 @@ public static class WindowsIntegration
         string rest = trimmed.StartsWith("\"", StringComparison.Ordinal)
             ? trimmed.Substring(trimmed.IndexOf('"', 1) + 1)
             : trimmed.Substring(trimmed.IndexOf(".exe", StringComparison.OrdinalIgnoreCase) + 4);
-        rest = rest.Trim();
+        rest = QuoteDocumentPlaceholders(rest.Trim());
         if (rest.IndexOf("%1", StringComparison.Ordinal) < 0 && rest.IndexOf("%L", StringComparison.OrdinalIgnoreCase) < 0)
         {
             rest = (rest + " \"%1\"").Trim();
         }
         return $"\"{Path.GetFullPath(launcherExePath)}\" {WrapperFlag} {rest}";
     }
+
+    /// <summary>
+    /// 따옴표 없는 %1·%L을 "%1"로 감싼다. Hwp.exe는 명령줄을 직접 읽어 공백 경로를 처리할 수 있지만,
+    /// 런처는 인자 배열로 받아 다시 인용하므로 공백에서 쪼개진 경로가 여러 문서로 전달된다.
+    /// </summary>
+    internal static string QuoteDocumentPlaceholders(string arguments) =>
+        System.Text.RegularExpressions.Regex.Replace(arguments, @"(?<![""\w])%([1Ll])(?![""\w])", "\"%$1\"");
 
     /// <summary>
     /// .hwp 더블클릭 연동 상태. 기본 앱이 한글이 아닌 다른 앱이면 <see cref="IntegrationStatus.OtherDefaultApp"/>.

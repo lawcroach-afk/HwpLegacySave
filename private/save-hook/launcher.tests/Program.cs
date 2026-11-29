@@ -761,6 +761,9 @@ if (args is ["--cli", string dotnet, string cli])
             !WindowsIntegration.IsWrapperCommand($"\"{launcherExe}\" \"%1\""));
         Check("assoc: wrapper keeps the original Hangul arguments",
             WindowsIntegration.BuildWrapperCommand(launcherExe, @"""C:\Hnc\Hwp.exe"" ""%1"" /n") == $"\"{launcherExe}\" --open \"%1\" /n" &&
+            WindowsIntegration.BuildWrapperCommand(launcherExe, @"""C:\Hnc\Hwp.exe"" %1 /n") == $"\"{launcherExe}\" --open \"%1\" /n" &&
+            WindowsIntegration.BuildWrapperCommand(launcherExe, @"C:\Hnc\Hwp.exe %L") == $"\"{launcherExe}\" --open \"%L\"" &&
+            WindowsIntegration.QuoteDocumentPlaceholders(@"/p ""%1"" %10 %1x") == @"/p ""%1"" %10 %1x" &&
             WindowsIntegration.BuildWrapperCommand(launcherExe, @"""C:\Hnc\Hwp.exe"" ""%1""") == WindowsIntegration.BuildWrapperCommand(launcherExe) &&
             WindowsIntegration.BuildWrapperCommand(launcherExe, @"C:\Hnc\Hwp.exe") == WindowsIntegration.BuildWrapperCommand(launcherExe) &&
             WindowsIntegration.BuildWrapperCommand(launcherExe, @"""C:\Other\Viewer.exe"" ""%1"" /x") == WindowsIntegration.BuildWrapperCommand(launcherExe));
@@ -795,6 +798,54 @@ if (args is ["--cli", string dotnet, string cli])
             deleted == 3 && !File.Exists(expired) && File.Exists(unrelated) &&
             File.Exists(Path.Combine(dir, "hwp-0.log")) && File.Exists(Path.Combine(dir, "hwp-2.log")) &&
             !File.Exists(Path.Combine(dir, "hwp-3.log")));
+
+        // 실행 중인 한글의 로그는 개수·기간 한도를 넘어도 보존한다(PID와 시작 시각 일치).
+        string liveDir = Path.Combine(dir, "live-logs");
+        Directory.CreateDirectory(liveDir);
+        DateTime liveStart = DateTime.Now.AddMinutes(-5);
+        string Line(DateTime at, int pid, string state) =>
+            $"{at:yyyy-MM-dd HH:mm:ss.fff} [pid {pid}] ReJITState: token=0x06000244 state={state}";
+        string liveLog = Path.Combine(liveDir, "hwp-live.log");
+        File.WriteAllLines(liveLog, [Line(liveStart.AddSeconds(2), 4242, "request-accepted"),
+            Line(liveStart.AddSeconds(3), 4242, "il-installed"), Line(liveStart.AddSeconds(4), 4242, "compiled")]);
+        string reusedPid = Path.Combine(liveDir, "hwp-reused.log");
+        File.WriteAllLines(reusedPid, [Line(liveStart.AddDays(-1), 4242, "compiled")]);
+        string other = Path.Combine(liveDir, "hwp-other.log");
+        File.WriteAllLines(other, [Line(liveStart.AddSeconds(2), 777, "compiled")]);
+        for (int i = 0; i < 3; i++) File.WriteAllText(Path.Combine(liveDir, $"hwp-new-{i}.log"), "log");
+        foreach (string old in new[] { liveLog, reusedPid, other }) File.SetLastWriteTimeUtc(old, now.AddDays(-30));
+        RejitLog.Prune(liveDir, TimeSpan.FromDays(14), maxFiles: 2, now,
+            new Dictionary<int, DateTime> { [4242] = liveStart });
+        Check("logs: prune keeps the log of a running Hangul past the retention limits",
+            File.Exists(liveLog) && !File.Exists(reusedPid) && !File.Exists(other));
+        Check("logs: a running Hangul's kept log still reports its applied state",
+            RejitLog.ReadStatusForStart(RejitLog.ReadLines(liveLog), 4242, 0x06000244, liveStart) == RejitStatus.Applied);
+        Check("logs: unreadable start time keeps every log of that PID",
+            RejitLog.BelongsToRunningProcess(reusedPid, new Dictionary<int, DateTime> { [4242] = DateTime.MinValue }));
+
+        // 런처가 로그를 읽는 동안에도 프로파일러(_SH_DENYNO)가 줄을 추가할 수 있어야 한다.
+        using (var reading = new FileStream(liveLog, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        {
+            bool appended;
+            try
+            {
+                using var writer = new FileStream(liveLog, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+                writer.WriteByte((byte)'\n');
+                appended = true;
+            }
+            catch (IOException) { appended = false; }
+            Check("logs: an open status reader leaves the log appendable for the profiler", appended);
+        }
+        using (var writing = new FileStream(liveLog, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
+        {
+            Check("logs: the status reader can read while the profiler holds the log open",
+                RejitLog.ReadLines(liveLog).Count >= 3);
+        }
+        string forwarded = Path.Combine(liveDir, "hwp-forwarded.log");
+        File.WriteAllText(forwarded, "log");
+        RejitLog.TryDelete(forwarded);
+        RejitLog.TryDelete(null);
+        Check("logs: a forwarding launch's log is removed", !File.Exists(forwarded));
 
         string settingsDir = Path.Combine(dir, "settings");
         Check("detected path: empty by default", SaveHookSettings.ReadDetectedPathRaw(settingsDir) is null);
@@ -1296,6 +1347,28 @@ if (args is ["--cli", string dotnet, string cli])
             Directory.GetDirectories(install, ".update-backup-*").Length == 0);
         Check("apply: smoke check runs the installed launcher", smoked == Path.Combine(install, "HwpSaveHook.exe"));
 
+        // 커밋 뒤 작업 폴더 정리가 막혀도(백신 등이 파일을 잡음) 결과는 applied여야 한다.
+        string updateWork = UpdateTransaction.WorkPath(install);
+        FileStream? scanner = null;
+        UpdateResult lockedCleanup;
+        try
+        {
+            lockedCleanup = UpdateInstaller.ReplaceFiles(payload, install, "9.0.0", exe =>
+            {
+                scanner = new FileStream(Path.Combine(updateWork, "backup", "HwpSaveHook.exe"), FileMode.Open,
+                    FileAccess.Read, FileShare.Read);
+                return true;
+            });
+            Check("apply: blocked cleanup after commit still reports applied",
+                lockedCleanup.Status == "applied" && Directory.Exists(updateWork) &&
+                !UpdateTransaction.HasPendingRecovery(install) &&
+                File.ReadAllText(Path.Combine(install, "HwpSaveHook.exe")) == "new-exe");
+        }
+        finally { scanner?.Dispose(); }
+        UpdateTransaction.CleanupCommitted(install);
+        Check("apply: startup cleanup removes a committed leftover work folder",
+            !Directory.Exists(updateWork) && File.ReadAllText(Path.Combine(install, "HwpSaveHook.exe")) == "new-exe");
+
         // ISSUE-003: 예전 실패분의 백업은 다음 업데이트가 지우면 안 된다.
         string staleBackup = Path.Combine(install, ".update-backup-old");
         Directory.CreateDirectory(staleBackup);
@@ -1375,6 +1448,80 @@ using (Process worker = StartSelf("--self-sleep"))
     try { HwpxExport.WaitForWorker(worker, CancellationToken.None, TimeSpan.FromMilliseconds(100)); }
     catch (IOException) { timedOut = true; }
     Check("export: deadline terminates an unresponsive worker", timedOut && worker.HasExited);
+}
+
+{
+    // 오토메이션 한글은 DCOM이 띄워 도우미의 자식이 아니다. 기록한 PID·시작 시각이 맞을 때만 종료한다.
+    string exportDir = NewTempDir();
+    try
+    {
+        string record = Path.Combine(exportDir, HwpxExport.ServerRecordName);
+        HwpxExport.RecordServer(record, new Dictionary<int, long> { [1] = 10 },
+            new Dictionary<int, long> { [1] = 10, [2] = 20, [3] = 30 });
+        Check("export: ambiguous new processes are not recorded", !File.Exists(record));
+        HwpxExport.RecordServer(record, new Dictionary<int, long> { [1] = 10 },
+            new Dictionary<int, long> { [1] = 10, [2] = 20 });
+        Check("export: the single new automation process is recorded", File.ReadAllText(record) == "2\n20");
+        File.Delete(record);
+
+        using (Process server = StartSelf("--self-sleep"))
+        {
+            File.WriteAllText(record, $"{server.Id}\n{server.StartTime.ToUniversalTime().Ticks + 1}");
+            bool spared = !HwpxExport.TerminateRecordedServer(record) && !server.HasExited;
+            File.WriteAllText(record, $"{server.Id}\n{server.StartTime.ToUniversalTime().Ticks}");
+            bool terminated = HwpxExport.TerminateRecordedServer(record) && server.WaitForExit(5000);
+            if (!server.HasExited) server.Kill();
+            Check("export: a reused PID is not terminated", spared);
+            Check("export: the recorded automation process is terminated after cancellation", terminated);
+        }
+        Check("export: a missing record terminates nothing",
+            !HwpxExport.TerminateRecordedServer(Path.Combine(exportDir, "none")));
+    }
+    finally { Directory.Delete(exportDir, recursive: true); }
+}
+
+{
+    string identityDir = NewTempDir();
+    try
+    {
+        string first = Path.Combine(identityDir, "a.dll");
+        string copy = Path.Combine(identityDir, "b.dll");
+        string different = Path.Combine(identityDir, "c.dll");
+        File.WriteAllText(first, "profiler");
+        File.WriteAllText(copy, "profiler");
+        File.WriteAllText(different, "other");
+        string dotted = Path.Combine(identityDir, ".", "A.DLL");
+        string viaParent = Path.Combine(identityDir, "sub", "..", "a.dll");
+        Check("identity: different spellings of one file are the same file",
+            FileIdentity.SameFile(first, dotted) && FileIdentity.SameFile(first, viaParent));
+        Check("identity: separate files are not the same file", !FileIdentity.SameFile(first, copy));
+        Check("identity: identical copies match by contents",
+            FileIdentity.SameFileOrContents(first, copy) && !FileIdentity.SameFileOrContents(first, different));
+        Check("identity: missing paths never match",
+            !FileIdentity.SameFile(first, Path.Combine(identityDir, "missing.dll")) && !FileIdentity.SameFileOrContents(null, first));
+    }
+    finally { Directory.Delete(identityDir, recursive: true); }
+}
+
+{
+    string? busyMessage = null, runningMessage = null;
+    try { SaveHookLauncher.StartSingleInstance(() => true, () => 0, @"Local\HwpSaveHook.Test." + Guid.NewGuid().ToString("N")); }
+    catch (HangulAlreadyRunningException error) { runningMessage = error.Message; }
+    string busyName = @"Local\HwpSaveHook.Test." + Guid.NewGuid().ToString("N");
+    using (var held = new Mutex(true, busyName))
+    {
+        var other = new Thread(() =>
+        {
+            try { SaveHookLauncher.StartSingleInstance(() => false, () => 0, busyName); }
+            catch (HangulAlreadyRunningException error) { busyMessage = error.Message; }
+        });
+        other.Start();
+        other.Join();
+        held.ReleaseMutex();
+    }
+    Check("messages: single-instance refusals are shown in Korean",
+        runningMessage is not null && busyMessage is not null &&
+        !runningMessage.Any(c => c is >= 'A' and <= 'z') && runningMessage.Contains("한글") && busyMessage.Contains("진행 중"));
 }
 
 static bool Try(Action action)

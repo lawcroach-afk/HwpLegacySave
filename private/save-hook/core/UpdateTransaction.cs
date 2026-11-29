@@ -74,7 +74,10 @@ internal static class UpdateTransaction
 
             WriteDurable(Path.Combine(work, CommitName + ".tmp"), "1");
             Move(Path.Combine(work, CommitName + ".tmp"), Path.Combine(work, CommitName), replace: false);
-            Retire(work);
+            // 커밋 뒤에는 새 버전이 확정됐다. 백신 등이 작업 폴더를 잠시 잡아 정리가 실패해도 결과를 바꾸지 않는다.
+            // 남은 폴더는 커밋 표식이 있어 롤백되지 않고, 다음 Recover(시작·다음 업데이트)가 정리한다.
+            try { Retire(work); }
+            catch (Exception error) when (IsFileFailure(error)) { }
             return new UpdateResult("applied", version, null);
         }
         catch (Exception error) when (IsFileFailure(error) || error is InvalidOperationException or System.Xml.XmlException)
@@ -165,10 +168,37 @@ internal static class UpdateTransaction
     {
         // 커밋/롤백 기록을 유지한 채 먼저 이름을 바꾼다. 부분 삭제가 작업의 상태를 바꾸지 않는다.
         string retired = work + "-retired-" + Guid.NewGuid().ToString("N");
-        Directory.Move(work, retired);
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                Directory.Move(work, retired);
+                break;
+            }
+            catch (Exception error) when (attempt < 4 && error is IOException or UnauthorizedAccessException)
+            {
+                Thread.Sleep(100 * (attempt + 1));
+            }
+        }
         try { Directory.Delete(retired, recursive: true); }
         catch (Exception error) when (IsFileFailure(error)) { }
     }
+
+    /// <summary>커밋을 마쳤지만 정리되지 못한 작업 폴더가 있으면 지운다. 롤백이 필요한 작업은 건드리지 않는다.</summary>
+    internal static void CleanupCommitted(string directory)
+    {
+        string work = Path.Combine(directory, WorkName);
+        if (!File.Exists(Path.Combine(work, CommitName))) return;
+        try
+        {
+            // 시작을 늦추지 않도록 잠금은 잠깐만 기다린다. 업데이트가 진행 중이면 다음 기회에 정리한다.
+            using FileStream installLock = OpenExclusive(Path.Combine(directory, WorkName + ".lock"), TimeSpan.FromMilliseconds(300));
+            if (File.Exists(Path.Combine(work, CommitName))) Recover(directory);
+        }
+        catch (Exception error) when (IsFileFailure(error)) { }
+    }
+
+    internal static string WorkPath(string directory) => Path.Combine(directory, WorkName);
 
     internal static void CopyPayload(string source, string destination)
     {

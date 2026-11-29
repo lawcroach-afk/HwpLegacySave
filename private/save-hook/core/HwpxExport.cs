@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Diagnostics;
 using System.ComponentModel;
 using System.Globalization;
@@ -28,15 +30,20 @@ public static class HwpxExport
                 StringComparison.OrdinalIgnoreCase))
             return 2;
 
+        string serverRecord = Path.Combine(directory, ServerRecordName);
         // 부모가 강제 종료돼도 COM 호출이 이 도우미를 무기한 살려 두지 않는다.
-        using var watchdog = new Timer(_ => Environment.Exit(1), null, TimeSpan.FromMinutes(2.1),
-            Timeout.InfiniteTimeSpan);
+        // Environment.Exit는 finally의 Quit()을 건너뛰므로 기록한 오토메이션 한글을 먼저 정리한다.
+        using var watchdog = new Timer(_ =>
+        {
+            TerminateRecordedServer(serverRecord);
+            Environment.Exit(1);
+        }, null, TimeSpan.FromMinutes(2.1), Timeout.InfiniteTimeSpan);
         (string? Version, string Data) result;
         string status;
         try
         {
             result = SaveHookLauncher.StartSingleInstance(SaveHookLauncher.IsHangulRunningInSession,
-                () => ReadHwpData(args[1]));
+                () => ReadHwpData(args[1], serverRecord));
             status = "ok";
         }
         catch (HangulAlreadyRunningException error)
@@ -74,7 +81,71 @@ public static class HwpxExport
             catch (Exception error) when (error is InvalidOperationException or Win32Exception) { }
             process.WaitForExit(2000);
             cancellationToken.ThrowIfCancellationRequested();
-            throw new IOException("한글 내보내기 제한 시간이 지났습니다. 한글의 파일 접근 승인 창을 확인하고 다시 시도하세요.");
+            throw new IOException("한글 내보내기 제한 시간이 지났습니다. 한글의 파일 접근 승인 창에 응답했는지 확인하고 다시 시도하세요. " +
+                                  "Hwp.exe가 계속 남아 있으면 작업 관리자에서 종료하세요.");
+        }
+    }
+
+    internal const string ServerRecordName = "server";
+
+    /// <summary>
+    /// 같은 Windows 세션의 Hwp.exe PID와 시작 시각(UTC ticks). 오토메이션 서버는 DCOM이 띄우므로
+    /// 도우미의 자식 프로세스가 아니다. COM 생성 전후 목록의 차이로 서버를 식별한다.
+    /// </summary>
+    internal static Dictionary<int, long> SessionHangulProcesses()
+    {
+        var result = new Dictionary<int, long>();
+        int session;
+        using (Process current = Process.GetCurrentProcess()) session = current.SessionId;
+        foreach (Process instance in Process.GetProcessesByName("Hwp"))
+        {
+            using (instance)
+            {
+                try
+                {
+                    if (instance.SessionId == session && !instance.HasExited)
+                        result[instance.Id] = instance.StartTime.ToUniversalTime().Ticks;
+                }
+                catch (Exception error) when (error is InvalidOperationException or Win32Exception) { }
+            }
+        }
+        return result;
+    }
+
+    /// <summary>새로 생긴 프로세스가 정확히 하나일 때만 기록한다. 애매하면 남의 한글을 종료하지 않도록 기록하지 않는다.</summary>
+    internal static void RecordServer(string record, IReadOnlyDictionary<int, long> before, IReadOnlyDictionary<int, long> after)
+    {
+        var created = after.Where(entry => !before.TryGetValue(entry.Key, out long ticks) || ticks != entry.Value).ToList();
+        if (created.Count != 1) return;
+        try
+        {
+            File.WriteAllText(record, string.Join("\n",
+                created[0].Key.ToString(CultureInfo.InvariantCulture), created[0].Value.ToString(CultureInfo.InvariantCulture)));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+    }
+
+    /// <summary>기록한 오토메이션 한글이 아직 같은 프로세스(PID·시작 시각 일치)면 종료한다.</summary>
+    internal static bool TerminateRecordedServer(string record)
+    {
+        try
+        {
+            if (!File.Exists(record)) return false;
+            string[] lines = File.ReadAllText(record).Split('\n');
+            if (lines.Length < 2 ||
+                !int.TryParse(lines[0], NumberStyles.None, CultureInfo.InvariantCulture, out int pid) ||
+                !long.TryParse(lines[1], NumberStyles.None, CultureInfo.InvariantCulture, out long ticks))
+                return false;
+            using Process server = Process.GetProcessById(pid);
+            if (server.HasExited || server.StartTime.ToUniversalTime().Ticks != ticks) return false;
+            server.Kill();
+            server.WaitForExit(5000);
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException
+                                      or InvalidOperationException or Win32Exception)
+        {
+            return false;
         }
     }
 
@@ -97,6 +168,7 @@ public static class HwpxExport
 
         string work = Path.Combine(Path.GetTempPath(), $"hwpsavehook-export-{Guid.NewGuid():N}");
         Directory.CreateDirectory(work);
+        bool serverClosed = false;
         try
         {
             string response = Path.Combine(work, "response");
@@ -122,11 +194,14 @@ public static class HwpxExport
             string data = reader.ReadString();
             if (status == "busy") throw new HangulAlreadyRunningException(data);
             if (status != "ok") throw new InvalidOperationException(data);
+            serverClosed = true; // 도우미가 Quit()으로 정상 종료했다.
             PublishHwp(data, destination, cancellationToken);
             return string.IsNullOrWhiteSpace(version) ? null : version;
         }
         finally
         {
+            // 취소·시간 초과·도우미 비정상 종료 뒤에는 화면 없는 오토메이션 한글이 남아 이후 실행을 막을 수 있다.
+            if (!serverClosed) TerminateRecordedServer(Path.Combine(work, ServerRecordName));
             try { Directory.Delete(work, recursive: true); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
         }
@@ -167,14 +242,20 @@ public static class HwpxExport
         }
     }
 
-    private static (string? Version, string Data) ReadHwpData(string source)
+    private static (string? Version, string Data) ReadHwpData(string source, string serverRecord)
     {
         object? instance = null;
         string stage = "오토메이션 시작";
         try
         {
             Type? type = Type.GetTypeFromProgID("HWPFrame.HwpObject") ?? Type.GetTypeFromProgID("HWPFrame.HwpObject.2");
-            if (type is null || (instance = Activator.CreateInstance(type)) is null)
+            if (type is null)
+                throw new InvalidOperationException("Windows에 한글 오토메이션이 등록되어 있는지 확인하세요.");
+            Dictionary<int, long> before = SessionHangulProcesses();
+            instance = Activator.CreateInstance(type);
+            // Open이 승인 창에서 멈출 수 있으므로 서버를 Open 전에 기록한다.
+            RecordServer(serverRecord, before, SessionHangulProcesses());
+            if (instance is null)
                 throw new InvalidOperationException("Windows에 한글 오토메이션이 등록되어 있는지 확인하세요.");
 
             dynamic hwp = instance;

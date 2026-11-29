@@ -2,210 +2,313 @@
 
 **감사일** 2026년 11월 29일
 
-**대상** `main`의 기준 커밋 `e91c38c`와 감사 시작 시 존재하던 v1.4.0 작업 트리 변경분
+**대상** `main`의 커밋 `f313f23` (v1.4.0, 작업 트리 변경 없음)
 
-**판정 기준** Confirmed는 호출 경로와 보호 장치를 확인했거나 시험으로 입증한 경우다. 코드로 확인한 항목에는 실제 장애나 공격을 재현했는지 별도로 명시했다.
+**방식** 기능 구현과 런타임 안정성 관점의 일회성 감사다. 코드는 수정하지 않았다. 이전 감사 보고서(v1.4.0 조치 전, 커밋 `fb8465a`의 `PROJECT_AUDIT.md`)가 지적한 5건의 조치 상태를 다시 확인했고, 그 범위 밖에서 새로 찾은 문제만 이슈로 남겼다.
+
+**판정 기준** Confirmed는 호출 경로와 보호 장치를 코드로 끝까지 확인했거나 테스트로 입증한 경우다. Likely는 코드 근거는 강하지만 실제 한글이나 Windows 환경에서 재현하지 못한 경우다.
+
+---
 
 ## 1. Executive Summary
 
-**전체 위험도는 High다.** 지원 빌드의 기본 흐름과 로컬 회귀 테스트는 안정적으로 통과했다. 높은 위험은 업데이트 도중 신뢰와 복구 상태가 끊기는 경계, 그리고 여러 프로세스가 같은 파일 연결이나 한글 상태를 다루는 경계에 집중된다.
+**프로젝트 상태는 양호하다. 전체 위험도는 Low~Medium이다.** 로컬 테스트 181건이 모두 통과했다. 이전 감사의 High 위험 5건(업데이트 검증 경계, 업데이트 복구 수명주기, 롤백 정리 범위, 투명 실행 상태 판정, 연동 해제 소유권)은 모두 코드에 조치가 반영돼 있다. Critical이나 High 등급의 문제는 새로 찾지 못했다.
 
-| 우선순위 | 가장 중요한 문제 |
-|---|---|
-| 1 | 업데이트 헬퍼가 적용 직전에 서명과 적용 대상 파일을 다시 검증하지 않는다. |
-| 2 | 업데이트 작업이 겹치거나 중간에 종료되면 작업 폴더와 설치 파일을 일관되게 복구할 수 없다. |
-| 3 | 업데이트 실패 후 정리가 이번 실행이 만들지 않은 일치 파일까지 삭제한다. |
-| 4 | 문서 더블클릭에서 프로파일러가 로드됐거나 상태를 읽지 못한 한글에 저장 모드가 확인된 것처럼 문서를 넘길 수 있다. |
-| 5 | 파일 연결 해제 시 런처가 처음 만든 확장자 매핑을 이후 다른 프로그램으로 바꾼 경우에도 삭제할 수 있다. |
+새로 찾은 문제는 장기 사용, 내보내기 중단, 업데이트 중단 같은 경계 조건에 몰려 있다.
 
-설치 폴더에 함께 보관한 파일은 실패 후 정리 범위에 이름이 걸리면 유실 가능성이 있다. 일반 문서 파일을 일괄 수정하는 경로는 확인되지 않았다. HWPX 내보내기는 원본을 수정하지 않고 같은 이름의 출력도 덮어쓰지 않는다. 우선 수정할 영역은 업데이트 검증과 적용을 잇는 경계, 작업별 복구 기록과 정리 범위다.
+| 순위 | 이슈 | 등급 / 신뢰도 |
+|---|---|---|
+| 1 | 실행 로그 정리가 아직 실행 중인 한글의 로그를 지운다. 이후 그 한글은 "적용 여부 확인 불가"로 판정되고, 더블클릭할 때마다 경고가 뜬다. | Medium / Confirmed |
+| 2 | HWPX 내보내기를 시간 초과나 취소로 끝내면 도우미 프로세스만 종료된다. COM으로 띄운 한글(Hwp.exe)은 화면 없이 남아 이후 실행·내보내기·업데이트를 막을 수 있다. | Medium / Likely |
+| 3 | 프로파일러 로그 쓰기와 런처의 로그 읽기가 같은 순간에 겹치면 로그 한 줄이 조용히 사라질 수 있다. 사라진 줄이 `failed`이면 실패한 한글이 "대기 중"으로 보인다. | Low / Likely |
+| 4 | 커밋까지 끝난 업데이트도 작업 폴더 이름 변경이 실패하면 "업데이트 실패·복구 필요"로 보고되고 런처가 다시 열리지 않는다. | Low / Likely |
+| 5 | 중단된 업데이트를 복구할 때 한글이 실행 중이면 복구가 거부된다. 이때 더블클릭한 문서는 열리지 않고 영어 오류 문구만 표시된다. | Low / Confirmed |
+
+**데이터 손상·유실 가능성은 확인되지 않았다.**
+- 업데이트는 백업, 저널, 커밋 표식으로 롤백할 수 있다. 정리 대상은 저널에 기록된 파일로 한정된다.
+- 파일 연결 해제는 현재 값이 이 런처가 쓴 값인지 확인한 뒤에만 지운다.
+- HWPX 내보내기는 원본을 수정하지 않고, 같은 이름의 출력을 덮어쓰지 않는다.
+- 이슈 3은 저장 형식 판정이 틀릴 수 있는 문제다. 실제로 일어나려면 드문 두 사건(ReJIT 실패, 쓰기와 읽기의 순간적 충돌)이 겹쳐야 한다.
+
+**가장 먼저 손볼 영역**은 실행 로그의 수명주기(이슈 1, 3)와 내보내기 중단 후 남는 한글 정리(이슈 2)다.
+
+---
 
 ## 2. Project Understanding
 
-HwpLegacySave는 Windows에 설치된 한글에서 지원 빌드의 HWPX 자동 전환을 제어하고, 별도 기능으로 저장된 HWPX를 HWP 5로 내보내는 비공식 런처다. 저장 유지용 프로파일러는 자식 한글 프로세스의 CLR에 로드되고, 검증된 대상의 IL을 메모리에서 교체한다. 내보내기는 Windows에 별도로 등록된 한글 오토메이션 서버를 사용한다.
+HwpLegacySave는 한글 2022 교육기관용처럼 `.hwp` 저장을 `.hwpx`로 바꾸는 빌드에서 HWP 저장을 유지하도록 돕는 비공식 Windows 런처다. 런처가 띄운 Hwp.exe에 CLR 프로파일러 DLL을 환경 변수로 연결한다. 프로파일러는 `Hwp.HwpFrame::ConvertToHwpxPath`를 ReJIT로 바꿔 HWPX 경로 변환을 건너뛴다. 디스크의 한글 파일은 수정하지 않는다. 이와 별도로, 설치된 한글의 COM 오토메이션으로 HWPX를 새 HWP 파일로 내보내는 기능이 있다.
 
-- **GUI**는 `App.xaml.cs::App_Startup`와 `MainWindow.xaml.cs`에서 시작한다. 일반 시작은 WPF 창으로, `--open`은 바로가기와 탐색기 연동으로, `--apply-update`와 `--smoke`는 업데이트에 연결된다.
-- **CLI**는 `launcher/Program.cs::LauncherCli.Run`에서 설치 목록, 계획, 실행, 바이너리 구조 확인, 내보내기 및 릴리스 서명 작업을 분기한다.
-- **핵심 모듈**에는 설치 탐지를 맡는 `HwpInstallations`, PE·CLR 판정을 맡는 `HwpBuildInspector`, 실행과 프로파일러 환경을 구성하는 `SaveHookLauncher`, 프로세스와 로그를 읽는 `HangulProcesses`·`RejitLog`, 파일 연결을 맡는 `WindowsIntegration`, 변환 및 형식 검사를 맡는 `HwpxExport`·`SavedFileInspector`, 업데이트를 맡는 `UpdateInstaller`·`UpdateManifestVerifier`가 있다.
-- **저장 방식**은 `%LOCALAPPDATA%\HwpSaveHook`의 설정·캐시·로그·업데이트 작업 파일, 바탕화면 `.lnk`, `HKCU\Software\Classes`의 열기 명령이다. 내보내기 출력은 사용자가 선택한 폴더에 생성된다. 저장소 자체에는 DB, 스키마, 마이그레이션, SQL 또는 서버 측 트랜잭션이 없다.
-- **외부 의존성**은 Windows 레지스트리와 Shell Link, 한글 및 CLR 프로파일러 API, 한글 COM 오토메이션, OLE Structured Storage, GitHub의 매니페스트·릴리스 파일이다. GUI는 WPF x64/.NET Framework 4.8, CLI·코어 테스트는 .NET 10 Windows, DLL은 MSVC x86이다. Python 검사 도구는 별도이며 CFB 세부 검사에 선택적 `olefile`을 사용한다. 릴리스 서명의 개인키는 Actions Secret에서 공급된다.
+저장소에는 `CLAUDE.md`와 `AGENTS.md`가 없다. 이 절은 `README.md`, `docs/BUILD.md`, `updates/README.md`, 빌드·워크플로 파일, 코드를 근거로 정리했다.
 
-| 사용자 흐름 | 입력에서 결과까지 |
-|---|---|
-| 탐지·직접 지정 | `Scan` / `SelectPath` → 레지스트리·프로세스·바로가기·폴더 후보 또는 명시 입력 → `ResolveInput` / `ChoosePreferred` → 실행 파일 판정 → 수동 설정 또는 자동 캐시 → 선택 경로와 상태 표시 |
-| GUI·CLI 실행 | `Start` / `LauncherCli.Run` → `CreatePlan` → SHA-256 카탈로그 또는 실험용 CLR·시그니처·IL 판정 → 세션 뮤텍스와 중복 검사 → 자식 프로세스 전용 환경 → DLL의 MVID·토큰 또는 시그니처 재검사 → PID·토큰별 ReJIT 결과 |
-| 탐색기·바로가기 | HKCU 열기 명령 또는 `.lnk` → `App_Startup` → 파일 연결 복구 및 경로 설정 조회 → 현재 실행 상태 판정 → 뮤텍스 안에서 다른 설치본 재확인 → 한글에 전달 → 래퍼 종료 |
-| 파일 연결 설정 | GUI 토글 또는 자동 복구 → `EnableFileAssociation` / `DisableFileAssociation` → ProgID별 이전 값 기록 또는 조회 → HKCU 변경 → Shell 통지 |
-| HWPX 내보내기 | GUI·CLI → `ExportAsync` → HWPX ZIP 구조·대상 검사 → 뮤텍스와 STA COM 열기 → HWP 데이터 디코딩 → 같은 폴더 임시 파일에서 HWP 5 검사 → 덮어쓰지 않는 이동 또는 오류 표시 |
-| 업데이트 | GUI 확인 → HTTPS 매니페스트의 ECDSA·버전·만료 판정 → ZIP 크기·SHA-256과 추출 검증 → 헬퍼 실행 및 GUI 종료 → 파일별 백업·교체·스모크 → 롤백 또는 결과 기록·재실행 |
+**주요 entrypoint**
+
+| Entrypoint | 위치 | 역할 |
+|---|---|---|
+| GUI 일반 시작 | [App.xaml.cs](private/save-hook/gui/App.xaml.cs) `App_Startup` → [MainWindow.xaml.cs](private/save-hook/gui/MainWindow.xaml.cs) | 탐지, 실행, 모드·연동 설정, 업데이트, 내보내기 |
+| `--open` 투명 실행 | `App.RunTransparentAsync` | 바로가기와 탐색기 더블클릭. 창 없이 한글을 띄운다 |
+| `--apply-update` / `--recover-update` | `App.ApplyUpdate` | 임시 폴더로 복사된 도우미가 설치 폴더를 교체하거나 복구한다 |
+| `--smoke` | `App_Startup` | 업데이트 직전·직후의 시작 검사 |
+| `--export-worker` | `HwpxExport.RunWorker` | 별도 프로세스의 STA에서 COM 내보내기를 수행한다 |
+| CLI | [launcher/Program.cs](private/save-hook/launcher/Program.cs) `LauncherCli.Run` | list, plan, run, inspect, export-hwp, update-keygen, update-sign |
+| 프로파일러 | [HwpSaveHookProfiler.cpp](private/save-hook/profiler/HwpSaveHookProfiler.cpp) | x86 CLR 프로파일러. MVID·토큰 또는 시그니처를 확인한 뒤 ReJIT한다 |
+
+**핵심 모듈**: `HwpInstallations`(탐지), `HwpBuildInspector`(PE·CLR·IL 판정), `SaveHookLauncher`(계획, 실행, 단일 실행 뮤텍스), `HangulProcesses`·`RejitLog`(실행 상태, 로그 판정), `WindowsIntegration`(바로가기, HKCU 파일 연결), `SaveHookSettings`(설정 파일), `HwpxExport`·`SavedFileInspector`(내보내기, 형식 확인), `UpdateInstaller`·`UpdateTransaction`·`UpdateManifestVerifier`(업데이트).
+
+**데이터 저장 방식**: DB, 마이그레이션, SQL은 없다.
+- `%LOCALAPPDATA%\HwpSaveHook\`: 설정 txt(원자적 교체로 저장), `assoc-backup.txt`, `logs\hwp-*.log`, `updates\`(스테이징, 결과 파일)
+- 설치 폴더의 `.hwpsavehook-update\`: 저널, 백업, 커밋 표식. `.hwpsavehook-update.lock`: 설치 폴더 잠금
+- `HKCU\Software\Classes`: 열기 명령
+- 바탕화면 `.lnk`
+- 사용자가 고른 내보내기 출력 파일
+
+**외부 의존성**: Windows 레지스트리, Shell Link, Toolhelp, CLR Profiling API, 한글 COM(`HWPFrame.HwpObject`), OLE Structured Storage, GitHub raw(매니페스트)와 Releases(ZIP). GUI는 .NET Framework 4.8 x64 WPF이고 Core 소스를 직접 포함한다. CLI와 테스트는 .NET 10이다. 프로파일러는 MSVC x86으로 빌드한다.
+
+**핵심 실행 흐름**
+
+```
+[한글 열기] Launch_Click → Start → FindPreferred/CreatePlan(해시·구조 판정)
+  → SaveHookLauncher.Launch → StartSingleInstance(Local\HwpSaveHook.Launch, 실행 중 검사)
+  → Process.Start(자식 전용 COR_* 환경) → RejitLog.WaitAsync/ObserveCompilation → 상태 문구
+
+[더블클릭] HKCU 열기 명령 "HwpSaveHook.exe --open %1" → App_Startup(복구 대기 확인)
+  → RunTransparentAsync → RepairFileAssociation → ResolveLaunchPath → CreatePlan
+  → HangulProcesses.GetStateForPath(모듈·로그 판정) → (필요하면 확인 대화상자)
+  → LaunchTransparent(뮤텍스 안에서 상태 재검증) → Hwp.exe(기존 창이면 문서 전달 후 종료)
+  → RejitLog.WaitAsync(12초) → 종료 코드
+
+[업데이트] CheckForUpdate → Download(HTTPS, 기한) → Verify(ECDSA P-256)
+  → Stage(ZIP 크기·해시) → LaunchHelper(임시 폴더 복사본) → 부모 종료
+  → Apply(lease → 부모 대기 → 설치 폴더 잠금 → 서명·해시 재검증 → Recover → Replace)
+  → Replace(백업 → 저널 → MoveFileEx → 설치본 smoke → 커밋 → Retire) → 결과 파일 → 재실행
+
+[HWPX 내보내기] Export_Click → HwpxExport.Export(입력 HWPX 확인, 출력 미존재 확인)
+  → 도우미 프로세스 --export-worker(뮤텍스, 실행 중 검사, COM Open/GetTextFile)
+  → 응답 파일 → PublishHwp(임시 파일, HWP 5 구조 확인, 같은 폴더 이름 변경)
+```
+
+---
 
 ## 3. Audit Coverage & Limitations
 
-- **문서와 규칙**은 `README.md`, `docs/BUILD.md`, `docs/VERSION-COMPATIBILITY.md`, 이전 감사 및 검증 기록, 프로젝트 설정, `Build-Local.ps1`, `.github/workflows/release.yml`, `updates/README.md`를 확인했다. 저장소의 루트와 추적 파일에 `CLAUDE.md`, `AGENTS.md`는 없었다. 대화에서 제공된 CodeGraph 우선·main 유지 규칙을 적용했다.
-- **CodeGraph 관계**는 `App_Startup → ApplyUpdate → Apply → ReplaceFiles → Rollback`, `RepairFileAssociation → EnableFileAssociation → WriteAssociationBackup → WriteSettingAtomic`, `RunTransparentAsync → ResolveLaunchPath → FindPreferred → ResolveInput`, `PublishHwp → SavedFileInspector.Inspect → InspectCompoundFile`, GUI·CLI의 `RejitLog.ReadStatus` 호출을 우선 조사했다. 잘린 파일 구간, 스크립트·CI, 테스트의 실제 격리 경로는 직접 확인했다. COM 동적 호출 및 CLR 콜백은 CodeGraph만으로 런타임 동작을 보장할 수 없어 호출 코드와 확인 로그를 구분했다.
-- **이번 감사에서 실행한 시험**은 이미 빌드된 v1.4.0 DLL로 자가 테스트를 `--no-build -- --cli` 경로에서 실행한 것이다. **163/163 통과, 실패 0, 건너뜀 0**이었다. 테스트의 파일과 레지스트리 쓰기는 임시 위치 및 `HKCU\Software\HwpSaveHookTest-<GUID>`로 격리됐다.
-- **이번 감사에서 실행한 추가 확인**은 CLI `list`, 설치 폴더를 입력한 `inspect --hwp`, 배포 GUI의 `--smoke`다. Windows 빌드 26300 ARM64 호스트에서 x64 패키지를 실행했다. CLI는 실제 한글 2022 교육기관용 `12.0.0.4645` x86 한 개와 32비트 COM 등록 경로, 검증 해시 일치, 토큰 `0x06000244`를 확인했다. `--smoke`는 종료 코드 0이었다. 이 모드는 창을 띄우거나 한글과 COM을 기동하지 않는다.
-- **미실행 범위**는 실제 문서 편집·내보내기 재시험, 사용자 탐색기 연결 변경, 실제 업데이트·서명 키·릴리스 배포, 의도적인 강제 종료, 실제 사용자 파일 삭제다. 2022 ON/OFF 저장과 한글 본문·굵은 서식 내보내기는 [기존 실기 기록](docs/VERSION-COMPATIBILITY.md)에 있는 증거다. 2018·2020·2024는 설치 구조 테스트만 있고 실설치 검증과 제보된 2024 오류 재현은 남아 있다.
-- **반증되어 제외한 이전 지적**으로는 손상된 PE 파서의 지정 예외, 이름만 같은 프로세스의 차단, 후속 업데이트가 기존 수동 복원 백업을 지우는 경로가 있다. 현재 방어 분기와 통과한 회귀 테스트를 확인했다. 보안 경계 결함은 소스 흐름으로 확인했으며, 신뢰 경계 우회 실행은 수행하지 않았다.
+**직접 읽은 코드(전체)**: `UpdateTransaction`, `UpdateInstaller`, `UpdateManifest`, `SaveHookLauncher`, `HangulProcesses`, `RejitStatus`, `HwpInstallations`, `WindowsIntegration`, `SaveHookSettings`, `SavedFileInspector`, `HwpxExport`, `App.xaml.cs`, `MainWindow.xaml.cs`, `release.yml`, `Build-Local.ps1`, `updates/latest.json`, `Directory.Build.props`, GUI csproj.
+
+**부분 확인**: `launcher/Program.cs`(명령 분기와 예외 처리), `HwpBuildInspector`(입력 크기 제한과 예외 경계), 프로파일러 C++(로그 함수, 상태 기록 지점, 환경 변수 파싱). 프로파일러의 IL 교체 자체와 검증 대상 판정은 이번에 다시 감사하지 않았다. 이전 감사에서 다룬 범위다.
+
+**CodeGraph 사용**: `codegraph_explore`로 `RejitLog.Prune`·`NewPath`·`ReadRunning`, `HangulProcesses.GetState`, `SaveHookLauncher.StartSingleInstance`, `HwpxExport.WaitForWorker`의 호출 관계와 영향 범위를 확인했다. 프롬프트 제출 시 자동으로 붙은 CodeGraph 문맥(`UpdateTransaction`, `WindowsIntegration`)도 참고했다. 나머지 흐름은 파일을 직접 읽어 추적했다.
+
+**실행한 테스트**:
+- `dotnet build launcher -c Release -r win-x64`: 성공, 오류 0개
+- `dotnet run --project launcher.tests -c Release -- --cli <dotnet> <hwp-save-hook.dll>`: **181/181 통과, 실패 0**
+
+테스트는 임시 폴더와 전용 테스트 레지스트리 경로만 사용한다. 실행 전에 이를 확인했다.
+
+**실행하지 않은 것**:
+- `Build-Local.ps1` 전체(MSVC 프로파일러 빌드와 프로브)
+- 실제 한글 실행, ReJIT, COM 내보내기
+- 실제 업데이트 설치
+- GitHub 릴리스 워크플로
+
+**분석상의 한계**:
+- CodeGraph는 `Prune`을 "3홉 안에 테스트 없음"으로 보고했다. 실제로는 테스트([launcher.tests/Program.cs:793](private/save-hook/launcher.tests/Program.cs#L793))가 직접 호출한다. 테스트 연결 정보는 참고용으로만 썼다.
+- 한글 COM 서버가 클라이언트 종료 후 어떻게 동작하는지(이슈 2)와 CRT 파일 공유 충돌(이슈 3)은 공개 API 동작과 코드로만 판단했고 재현하지 못했다.
+
+**이전 감사 지적 사항 재확인**
+
+| 이전 이슈 | 확인한 조치 | 상태 |
+|---|---|---|
+| 적용 직전 재검증 없음 | `Apply`가 lease를 잡은 상태에서 서명 매니페스트를 다시 검증하고, 같은 `FileStream`으로 해시를 확인한 뒤 압축을 푼다. ZIP 안 실행 파일 버전과 서명된 버전도 대조한다. | 조치됨 |
+| 작업 중복·중단 복구 없음 | 설치 폴더 잠금, 저널, 커밋 표식, `Recover`, 시작 시 `CanRelaunch` → 복구 도우미 | 조치됨 |
+| 롤백 정리 범위 과다 | `Recover`는 저널에 기록된 경로만 복원하거나 삭제한다. 기존 파일은 미리 백업한다. | 조치됨 |
+| 투명 실행 상태 판정 부족 | `GetStateForPath`가 로그로 ReJIT 상태를 판정하고, `ValidateTransparentState`가 뮤텍스 안에서 상태를 다시 확인한다. | 조치됨(이슈 1, 3은 이 판정이 기대는 로그의 신뢰성 문제다) |
+| 연동 해제가 타인 값 삭제 | `DeleteOwnedDefault`가 현재 값이 자신의 ProgId일 때만 지운다. 래퍼 명령일 때만 복원한다. | 조치됨 |
+
+---
 
 ## 4. High-Risk Issues
 
-### [ISSUE-001] 업데이트 적용 단계에서 서명과 적용 파일의 연결이 끊긴다
+### [ISSUE-001] 실행 로그 정리가 실행 중인 한글의 로그를 지워 상태 판정을 무너뜨린다
 
-- **위치** [App.ApplyUpdate](private/save-hook/gui/App.xaml.cs#L46), [UpdateInstaller.Stage](private/save-hook/core/UpdateInstaller.cs#L73), [LaunchHelper](private/save-hook/core/UpdateInstaller.cs#L165), [Apply](private/save-hook/core/UpdateInstaller.cs#L192), [ReplaceFiles](private/save-hook/core/UpdateInstaller.cs#L236)
-- **우선순위** High
-- **신뢰도** Confirmed · 소스 흐름 확인
-- **문제** 다운로드 단계는 매니페스트와 ZIP을 검증한다. 헬퍼에는 풀린 폴더와 설치 경로가 전달되고, 적용 단계에서는 해당 폴더의 파일을 다시 검증하지 않고 열거해 교체한다.
-- **발생 조건** 검증된 ZIP과 헬퍼가 읽는 파일 집합이 달라지거나, 적용 진입점에서 이전 검증과 연결이 없는 작업을 받는 경우다.
-- **영향** 동일 사용자 권한으로 쓰기 가능한 설치에서 교체된 내용이 스모크 검사나 재실행으로 이어질 수 있다. OS 권한 상승이나 원격에서 직접 이 경로에 도달한다는 증거는 없다.
-- **근거** `Stage`의 해시 검증 결과나 서명된 매니페스트를 `Apply`가 전달받아 검증하지 않는다. `ReadPayloadVersion`은 실행 파일의 버전 표시만 읽고 `RunSmoke`는 교체 후에 실행한다.
-- **반증 확인** HTTPS, ECDSA, ZIP 크기·해시, 추출 경로와 필수 파일 검사는 정상 다운로드를 보호한다. 사용자 승인, 부모 종료 대기, 한글 실행 검사, PE 스모크는 적용 시점의 파일 무결성을 보장하지 않는다.
-- **호출/영향 범위** `MainWindow.InstallUpdate → Stage / LaunchHelper → App_Startup → ApplyUpdate → Apply → ReplaceFiles → RunSmoke`. 영향을 받는 것은 사용자 설치의 실행 파일, DLL, 구성 파일과 이후 재실행이다.
-- **권장 수정 방향** 헬퍼가 서명된 매니페스트와 ZIP을 인계받아 적용 직전에 독립 검증하고, 검증된 파일 집합만 교체하도록 한다. 정상 업데이트의 설치 폴더와 작업 식별자도 검증 경계에 포함한다.
-- **필요한 회귀 테스트** 검증 없이 들어온 작업, 검증 후 내용이 달라진 작업, 설치 대상이 다른 작업은 설치 파일의 해시와 내용이 모두 유지돼야 한다. 정상 서명 작업만 스모크에 도달해야 한다.
+- **위치:** [RejitStatus.cs:33-63](private/save-hook/core/RejitStatus.cs#L33-L63) `RejitLog.NewPath` / `RejitLog.Prune`, [HangulProcesses.cs:104-112](private/save-hook/core/HangulProcesses.cs#L104-L112) `GetState`
+- **우선순위:** Medium
+- **신뢰도:** Confirmed (코드 흐름)
+- **문제:** `Prune`은 최근 수정 시각 순으로 200번째 이후 파일과 14일이 지난 파일을 모두 지운다. 그 로그를 쓴 한글이 아직 실행 중인지는 보지 않는다. 주석에는 "실행 중인 한글이 쓰고 있는 파일은 건너뛴다"고 적혀 있다. 하지만 프로파일러는 한 줄을 쓸 때마다 파일을 열고 닫으므로([HwpSaveHookProfiler.cpp:53-72](private/save-hook/profiler/HwpSaveHookProfiler.cpp#L53-L72)) 삭제가 막히지 않는다.
+- **발생 조건:** 한글 하나를 계속 켜 둔 채로 HWP 저장 모드 실행(더블클릭, 바로가기, [한글 열기])을 200번 넘게 하는 경우다. 기존 창으로 문서를 넘기는 실행도 매번 새 로그를 만든다. 프로파일러 `Initialize`가 `SetEventMask2` 줄을 쓰기 때문이다. 하루 수십 건을 여는 사무 환경에서 며칠이면 도달한다. 한 세션이 14일을 넘겨도 같은 일이 생긴다. 메인 한글의 로그는 첫 저장 때 `compiled`를 쓴 뒤로 거의 갱신되지 않아 가장 먼저 정리된다.
+- **영향:** 로그가 지워지면 `ReadRunning`이 `NotObserved`를 돌려주고, 상태는 `Unknown`이 된다. 이후 더블클릭할 때마다 "이미 실행 중인 한글에 HWP 저장 모드가 적용됐는지 확인할 수 없습니다… 그래도 문서를 열까요?"가 뜬다. GUI도 "확인할 수 없습니다. 문서를 저장하고 종료한 뒤…"를 표시한다. 저장 결과 자체는 바뀌지 않지만, 정상 상태를 오경보한다. 그러면 사용자가 불필요하게 재시작하거나 경고에 무감각해진다.
+- **근거:** `NewPath`는 GUI의 `Start`, `RunTransparentAsync`, CLI `run`에서 실행할 때마다 호출된다(CodeGraph 호출자 3곳). `Prune`이 삭제를 건너뛰는 경우는 정렬 순위와 보관 기간 조건뿐이다. `GetState`는 모듈이 로드된 프로세스에서 로그 상태가 `Applied`나 `RequestAccepted`가 아니면 `unknown = true`로 둔다.
+- **반증 확인:** `ReadRunning`의 `.Take(MaxFiles)`와 시작 시각 필터는 읽는 범위만 줄인다. 삭제를 막지 않는다. 삭제 실패(IOException)만 건너뛰는데, 프로파일러는 파일을 계속 열어 두지 않는다. 로그를 다시 확인하거나 다른 신호로 대체하는 경로는 없다.
+- **호출/영향 범위:** `NewPath` ← `App.RunTransparentAsync`, `MainWindow.Start`, `LauncherCli` run. `ReadRunning` ← `HangulProcesses.GetState` ← `GetStateForPath`(투명 실행 사전·사후 판정, `ValidateTransparentState`), `GetState()`(GUI 상태 문구, 실행 거부 시 안내).
+- **권장 수정 방향:** 정리 대상에서 살아 있는 프로세스의 로그를 뺀다. 예를 들어 같은 세션의 Hwp.exe PID와 시작 시각을 구하고, 로그 줄의 `[pid N]`과 시각을 대조해 일치하면 보존한다. 또는 메인 프로세스가 주기적으로 heartbeat 줄을 쓰게 한다. 문서를 넘기기만 하고 바로 끝나는 실행의 로그는 즉시 지워도 된다.
+- **필요한 회귀 테스트:** 임시 폴더에 로그 201개를 만들고, 가장 오래된 로그에 현재 테스트 프로세스 PID의 `request-accepted`·`il-installed`·`compiled` 줄을 둔다. `Prune(maxFiles: 200)`을 실행한 뒤 그 파일이 남아 있어야 하고, 이 PID로 `ReadRunning`을 호출하면 `Applied`여야 한다.
 
-### [ISSUE-002] 업데이트 중복 실행과 중단을 복구할 작업 수명주기가 없다
+### [ISSUE-002] 내보내기 시간 초과·취소 후 COM으로 띄운 한글이 남을 수 있다
 
-- **위치** [UpdateInstaller.Stage](private/save-hook/core/UpdateInstaller.cs#L73), [CleanupStaging](private/save-hook/core/UpdateInstaller.cs#L384), [ReplaceFiles](private/save-hook/core/UpdateInstaller.cs#L236), [WriteResult / ConsumeResult](private/save-hook/core/UpdateInstaller.cs#L355)
-- **우선순위** High
-- **신뢰도** Confirmed · 소스 흐름 확인, 경쟁·강제 종료 실험 미실행
-- **문제** 공유 스테이징에서 현재 작업이 쓰는 폴더와 이전 작업의 폴더를 구분하지 않는다. 설치 교체는 파일별 두 번의 이동으로 진행하고, 복원 목록은 헬퍼 프로세스 메모리에만 있다.
-- **발생 조건** 두 런처에서 업데이트를 시작하거나, 기존 파일을 백업으로 이동한 뒤 새 파일을 놓기 전후에 헬퍼가 강제 종료되거나 시스템이 중단되는 경우다.
-- **영향** 다운로드·교체가 실패하거나 구·신 파일이 섞인 설치가 남을 수 있다. 실행 파일 이동 사이에 종료되면 해당 설치에서 런처를 열 수 없다. 동일 사용자의 다른 설치본이 수행한 업데이트 결과도 공유 결과 파일로 혼재할 수 있다.
-- **근거** `Stage`는 시작할 때 `CleanupStaging`으로 이름 접두사가 일치하는 폴더를 검사한다. 나이, 소유 작업, 실행 여부를 확인하지 않는다. `replaced`는 메모리 목록이고, 시작 시 이를 복원하는 경로가 없다.
-- **반증 확인** GUI의 `_busy`는 해당 창만 제어한다. ZIP을 쓰는 동안의 공유 잠금이나 실행 중인 헬퍼 EXE 잠금은 추출된 별도 폴더 전체를 보호하지 않는다. 부모 PID·한글 검사와 GitHub Actions의 동시성 설정은 로컬 다중 업데이트를 직렬화하지 않는다. 예외를 포착하면 롤백하지만 프로세스가 중단되면 catch가 실행되지 않는다.
-- **호출/영향 범위** `InstallUpdate → Stage → CleanupStaging`과 `ApplyUpdate → Apply → ReplaceFiles → Rollback`. 같은 사용자 아래 여러 포터블 설치본도 스테이징과 결과 위치를 공유한다.
-- **권장 수정 방향** 설치 대상별 배타적 적용과 공유 스테이징의 작업별 소유권을 둔다. 파일 이동 전에 디스크에 복구 정보를 기록하고 다음 실행에서 복구한다. 종료됐음을 확인한 작업만 정리한다.
-- **필요한 회귀 테스트** 첫 작업이 추출을 완료한 시점에 두 번째 작업을 시작해 첫 payload가 보존되는지 확인한다. 격리 설치에서 파일 교체의 각 단계마다 헬퍼를 중단한 뒤 재시작하여 일관된 구버전 또는 신버전으로 회복하는지 확인한다.
+- **위치:** [HwpxExport.cs:61-79](private/save-hook/core/HwpxExport.cs#L61-L79) `WaitForWorker`, [HwpxExport.cs:31-33](private/save-hook/core/HwpxExport.cs#L31-L33) watchdog, [HwpxExport.cs:170-219](private/save-hook/core/HwpxExport.cs#L170-L219) `ReadHwpData`
+- **우선순위:** Medium
+- **신뢰도:** Likely (코드 근거는 확정적이다. 한글 COM 서버의 종료 동작은 재현하지 못했다.)
+- **문제:** 시간 초과(2분)나 [작업 취소] 때 `WaitForWorker`는 도우미 프로세스만 `Kill`한다. 한글 오토메이션 서버는 DCOM이 띄운 별도의 Hwp.exe다. 도우미의 자식 프로세스가 아니며, 코드 어디에서도 추적하거나 정리하지 않는다. 도우미 안의 watchdog도 `Environment.Exit(1)`로 끝나므로 `finally`의 `Quit()`이 실행되지 않는다.
+- **발생 조건:** README가 안내하는 "파일 접근 승인" 창에 2분 안에 답하지 않거나, 그 사이 [작업 취소]를 누른 경우다. 이때 Hwp.exe는 `Open` 호출 안에서 모달 대화상자를 띄운 채 멈춰 있다. 클라이언트가 사라진 뒤에도 그 프로세스가 남을 가능성이 높다.
+- **영향:** 남은 Hwp.exe는 화면에 창이 없고 프로파일러도 없다. 그러면 다음 문제가 생긴다.
+  - `IsHangulRunningInSession`이 true가 되어 [한글 열기], 다음 내보내기, 업데이트 설치가 "한글을 닫으라"는 안내로 막힌다. 사용자가 닫을 창이 보이지 않는다.
+  - 더블클릭은 `SomeUnhooked` 경고를 띄운다. 경고를 무시하고 열면 문서가 훅 없는 한글로 넘어가 HWPX로 저장될 수 있다.
+  - 시간 초과 문구는 "다시 시도하세요"라고 안내하지만, 다시 시도하면 바로 `busy`가 된다.
+- **근거:** `WaitForWorker`의 `catch (OperationCanceledException)` 블록은 `process.Kill()`만 호출한다. `ReadHwpData`가 COM 인스턴스의 프로세스 ID를 얻거나 기록하는 코드는 없다. 기존 테스트("export: cancellation terminates the isolated worker", "deadline terminates…")는 가짜 도우미로 도우미 종료만 확인한다.
+- **반증 확인:** 런처 쪽 뮤텍스가 남는 문제는 없다. 버려진 뮤텍스는 `AbandonedMutexException`으로 회수된다. 원본과 출력 파일도 보존된다(`PublishHwp` 이전 단계). 남는 것은 Hwp.exe 프로세스 하나다. 한글이 클라이언트 연결이 끊긴 뒤 스스로 종료하도록 구현돼 있다면 문제가 사라진다. 이 동작은 확인하지 못했다.
+- **호출/영향 범위:** `WaitForWorker` ← `HwpxExport.Export` ← `ExportAsync` ← `MainWindow.Export_Click`, CLI `export-hwp`. 남은 프로세스는 `IsHangulRunningInSession`(Launch, Apply, 내보내기)과 `GetState`/`GetStateForPath`(GUI 상태, 투명 실행)에 모두 영향을 준다.
+- **권장 수정 방향:**
+  - 도우미가 COM 생성 직전과 직후의 Hwp.exe PID 목록 차이로 오토메이션 서버 PID와 시작 시각을 응답 파일이나 별도 파일에 먼저 기록한다. 부모는 취소·시간 초과 때 그 프로세스를 PID와 시작 시각으로 확인한 뒤 종료한다.
+  - watchdog은 `Environment.Exit` 전에 같은 정리를 시도한다.
+  - 실패 문구에는 남은 한글을 작업 관리자에서 종료하라는 안내를 넣는다.
+- **필요한 회귀 테스트:** 가짜 COM 서버 역할의 자식 프로세스를 따로 띄우고 그 PID를 기록하는 가짜 도우미를 만든다. `WaitForWorker`가 시간 초과로 끝난 뒤 기록된 서버 프로세스도 종료돼야 한다. PID가 재사용된 경우(시작 시각 불일치)에는 종료하지 않아야 한다.
 
-### [ISSUE-003] 업데이트 롤백 정리가 설치 폴더의 다른 파일을 지울 수 있다
+### [ISSUE-003] 프로파일러 로그 줄이 동시 읽기와 겹치면 조용히 유실된다
 
-- **위치** [UpdateInstaller.ReplaceFiles의 오류 처리](private/save-hook/core/UpdateInstaller.cs#L274)
-- **우선순위** High
-- **신뢰도** Confirmed · 소스 흐름 확인, 실제 삭제 실험 미실행
-- **문제** 롤백 후 설치 트리를 재귀적으로 열거해 `*.update-*`와 일치하는 파일을 삭제한다. 이번 작업이 실제 생성한 임시 파일과 기존 파일을 구분하지 않는다.
-- **발생 조건** 포터블 설치 폴더 또는 그 하위 폴더에 이름이 패턴에 해당하는 파일이 있으며 업데이트 교체나 스모크가 실패하는 경우다.
-- **영향** 설치와 무관한 사용자 파일이나 다른 작업의 임시 파일이 삭제될 수 있다. 롤백 목록에는 이러한 파일의 백업이 없어 자동으로 되돌릴 수 없다.
-- **근거** `replaced`는 교체된 대상과 백업 경로만 추적한다. 정리 분기는 그 목록과 무관하게 `Directory.GetFiles(target, "*.update-*", SearchOption.AllDirectories)`의 결과를 삭제한다. 이 열거 자체가 실패하면 원래 롤백 결과를 보고하는 코드에도 도달하지 못할 수 있다.
-- **반증 확인** 같은 볼륨에 복사한 뒤 이동하는 방식과 GUID 임시 이름은 이번 작업의 임시 파일 이름을 구분한다. 삭제 분기가 그 구분을 사용하지 않으므로 보호 효과가 없다. 이전 실패의 `.update-backup-*` 디렉터리를 남겨두는 방어도 이 파일 패턴에 대한 보호가 아니다.
-- **호출/영향 범위** `Apply → ReplaceFiles → Rollback → 실패 후 정리`. 삭제 범위는 업데이트 패키지의 파일 목록이 아니라 실제 설치 트리다.
-- **권장 수정 방향** 이번 실행에서 생성한 임시 파일의 정확한 경로만 기록하고 정리한다. 정리 오류는 원래 업데이트 오류 및 복원 결과와 별도로 기록한다.
-- **필요한 회귀 테스트** 임시 설치 폴더에 업데이트 전부터 존재하는 이름 일치 표식 파일과 무관한 하위 폴더를 둔다. 스모크를 실패시켜 기존 파일과 표식은 바이트 단위로 유지되고 이번 작업의 임시 파일만 사라지는지 확인한다.
+- **위치:** [HwpSaveHookProfiler.cpp:46-73](private/save-hook/profiler/HwpSaveHookProfiler.cpp#L46-L73) `Log`, [RejitStatus.cs:95-144](private/save-hook/core/RejitStatus.cs#L95-L144) `ReadRunning` / `WaitAsync`
+- **우선순위:** Low
+- **신뢰도:** Likely (CRT와 .NET의 공유 모드 명세로 판단했다. 재현하지 못했다.)
+- **문제:** 프로파일러는 `_wfopen_s(..., L"a+, ccs=UTF-8")`로 로그를 연다. MS 문서에 따르면 `_wfopen_s`로 연 파일은 공유되지 않는다. 런처는 `File.ReadAllLines`·`File.ReadLines`로 읽는다. 이 API는 `FileShare.Read`로 열기 때문에, 런처가 읽는 순간에는 프로파일러가 쓰기 위해 파일을 열 수 없다. 이때 `Log`는 아무것도 하지 않고 반환한다. 재시도도 없다.
+- **발생 조건:** 투명 실행(150ms 주기, 12초), GUI 관찰(500ms 주기), 상태 조회(`ReadRunning`)가 파일을 여는 짧은 순간에 프로파일러가 상태 줄을 쓰는 경우다.
+- **영향:**
+  - `compiled` 줄이 사라지면 GUI가 "요청 접수"에 계속 머무른다.
+  - 더 나쁜 경우는 `request-accepted` 뒤의 `failed` 줄이 사라지는 것이다. 그러면 실패한 한글이 `Pending`으로 판정되고, 투명 실행은 이 상태를 정상으로 보고 경고 없이 문서를 넘긴다. 이 제품이 막으려는 "모르는 사이 HWPX 저장"이 일어난다.
+  - 다만 ReJIT 실패와 짧은 충돌이 겹쳐야 하므로 빈도는 낮다.
+- **근거:** `Log`는 `_wfopen_s`가 실패하면 `return`한다. 런처가 읽는 쪽은 실패 시 `NotObserved`로 처리하고 다음 주기에 다시 읽으므로 읽기 쪽 유실은 없다. 문제는 쓰기 쪽만이다.
+- **반증 확인:** 런처의 재시도는 읽기 실패만 보완한다. 프로파일러 쪽에는 유실을 감지할 수단(순번, 재시도)이 없다.
+- **호출/영향 범위:** 모든 `LogRejitState` 호출 지점(`request-accepted`, `il-installed`, `compiled`, `failed`)과 `ReadStatus`를 쓰는 모든 상태 판정(`WaitAsync`, `ReadRunning` → `GetState`).
+- **권장 수정 방향:** 프로파일러를 `_wfsopen(path, L"a+, ccs=UTF-8", _SH_DENYNO)`로 바꾸거나, `CreateFileW`에 `FILE_SHARE_READ | FILE_SHARE_WRITE`를 주고 `FILE_APPEND_DATA`로 쓴다. 공유 위반이 나면 짧게 재시도한다. 런처 쪽 읽기는 `FileShare.ReadWrite`로 연다.
+- **필요한 회귀 테스트:** 한 프로세스가 `FileShare.Read`로 로그를 잡고 있는 동안 프로파일러 `Log`(또는 같은 공유 모드를 쓰는 테스트 헬퍼)가 줄을 추가한 경우를 만든다. 잠금을 풀면 그 줄이 파일에 있어야 한다. 프로브 빌드(`build-and-probe.ps1`) 단계에서 실행할 수 있다.
 
-### [ISSUE-004] 탐색기 실행에서 저장 모드 적용을 충분히 확인하지 않는다
+### [ISSUE-004] 커밋된 업데이트도 작업 폴더 정리 실패 시 실패로 보고된다
 
-- **위치** [HangulProcesses.GetState](private/save-hook/core/HangulProcesses.cs#L69), [App.RunTransparentAsync](private/save-hook/gui/App.xaml.cs#L111), [SaveHookLauncher.LaunchTransparent](private/save-hook/core/SaveHookLauncher.cs#L338), [RejitLog.ReadStatus](private/save-hook/core/RejitStatus.cs#L63)
-- **우선순위** High
-- **신뢰도** Confirmed · 판정 경로 확인, 권한 제한·ReJIT 실패 실기 재현 미실행
-- **문제** 기존 한글에 DLL이 보이면 `AllHooked`가 된다. DLL이 있어도 ReJIT 요청 또는 IL 적용·컴파일이 실패할 수 있다. 모듈 조회가 불가능한 `Unknown`도 투명 실행에서는 경고 조건에 포함되지 않는다. 새 프로세스에 대해서도 전달 직후 결과를 관찰하지 않는다.
-- **발생 조건** 같은 경로의 한글이 이미 실행 중이고 프로파일러가 로드된 뒤 작업에 실패했거나, 권한·일시 오류로 모듈 목록을 읽을 수 없는 경우다.
-- **영향** 사용자가 저장 모드가 켜졌다고 기대하고 문서를 편집했는데 원래 한글 저장 동작에 따라 HWPX가 될 수 있다. 문서 본문이 사라진다는 증거는 없다.
-- **근거** 네이티브 프로파일러에는 요청·컴파일 실패를 따로 기록하는 분기가 있다. GUI 및 CLI 실행은 로그 상태를 읽지만 `--open`은 `SomeUnhooked`에만 경고하고 반환된 프로세스를 바로 해제한다.
-- **반증 확인** 실행 계획의 SHA-256·구조 검사, 프로파일러의 런타임 대상 확인, 뮤텍스 안의 다른 설치본 재검사는 잘못된 대상 적용을 줄인다. 같은 설치본의 실패 여부나 권한상 조회 불능을 해결하지 않는다. `request-accepted`를 최종 성공과 구분하는 기존 로그 판정은 이 경로에 연결되지 않는다.
-- **호출/영향 범위** `.lnk` / 탐색기 → `App.RunTransparentAsync → GetStateForPath → HasModule`, 이후 `LaunchTransparentCore → Process.Start`. GUI 직접 실행 및 CLI의 로그 보고가 대조 경로다.
-- **권장 수정 방향** 준비됨, 실제 적용됨, 실패, 확인 불가를 구분한다. 기존 프로세스 판정에 PID·토큰별 증거를 사용하고 확인 불가 또는 실패 상태에 사용자 선택을 제공한다. 첫 저장에서 컴파일되는 정상 흐름을 함께 보존한다.
-- **필요한 회귀 테스트** DLL이 있으나 실패 로그가 있는 프로세스, 모듈 조회 불가, 정상 요청 접수, IL 설치·컴파일 완료를 각각 모델링한다. 불확실한 상태가 적용 완료로 표시되지 않고 기존 문서 전달 여부가 정책대로 결정되는지 확인한다.
+- **위치:** [UpdateTransaction.cs:75-92](private/save-hook/core/UpdateTransaction.cs#L75-L92) `Replace`, [UpdateTransaction.cs:164-171](private/save-hook/core/UpdateTransaction.cs#L164-L171) `Retire`, [App.xaml.cs:104-127](private/save-hook/gui/App.xaml.cs#L104-L127) `ApplyUpdate`
+- **우선순위:** Low
+- **신뢰도:** Likely (상태 전이는 코드로 확인했다. 발생 조건은 환경에 따라 다르다.)
+- **문제:** 커밋 표식을 쓴 뒤의 `Retire`(`Directory.Move`)도 같은 `try` 안에 있다. 이름 변경이 실패하면 catch로 넘어가 `Recover`를 호출한다. 커밋 표식이 있으므로 롤백하지 않고 다시 `Retire`를 시도한다. 같은 이유로 또 실패하면 `"recovery-required"`와 "업데이트 실패… 자동 복구 실패" 문구를 돌려준다.
+- **발생 조건:** 백신, 검색 인덱서, 동기화 클라이언트가 방금 만든 `.hwpsavehook-update\backup` 아래 파일을 공유 삭제 없이 잠시 잡고 있는 경우다.
+- **영향:** 새 버전은 정상 설치됐는데 도우미가 경고 대화상자를 띄운다. `--relaunch` 조건(`applied`, `rolled-back`, `recovered`)에 맞지 않아 런처가 다시 열리지 않는다. 다음 시작 화면에도 "업데이트를 완료하지 못했습니다"가 표시된다. 데이터 손상은 없고, 다음 업데이트의 `Recover`가 남은 폴더를 정리한다.
+- **근거:** `Replace`의 catch 필터에 `IOException`이 포함된다. `Recover`의 `rollback` 조건은 `!File.Exists(committed)`다. `Retire` 실패는 두 번 모두 그대로 전파된다.
+- **반증 확인:** 커밋 이후라 롤백이 일어나지 않는 것은 확인했다. 데이터는 안전하다. 잘못되는 것은 상태 보고뿐이다. `HasPendingRecovery`는 커밋이 있으면 false이므로 다음 실행은 정상이다.
+- **호출/영향 범위:** `Replace` ← `UpdateInstaller.Apply`, `ReplaceFiles`(테스트). 결과는 `WriteResult` → `ConsumeResult`(GUI 시작 문구)와 `ApplyUpdate` 재실행 판정으로 전달된다.
+- **권장 수정 방향:** 커밋 표식을 쓴 뒤의 `Retire` 실패는 별도로 잡는다. 결과는 `"applied"`로 두고 남은 폴더는 다음 시작에 정리한다. `Retire` 안에서 이름 변경을 짧게 재시도하는 방법도 있다.
+- **필요한 회귀 테스트:** `Replace` 성공 경로에서 커밋 직후 `backup` 아래 파일 하나를 `FileShare.Read`로 열어 둔다(테스트 훅이나 smoke 콜백 사용). 결과가 `"applied"`여야 하고, 설치 파일은 새 버전이어야 하며, `HasPendingRecovery`는 false여야 한다.
 
-### [ISSUE-005] 연동 해제가 이후 변경된 확장자 기본값을 제거할 수 있다
+### [ISSUE-005] 업데이트 복구 대기 중 한글이 실행돼 있으면 더블클릭한 문서가 열리지 않는다
 
-- **위치** [WindowsIntegration.EnableFileAssociation](private/save-hook/core/WindowsIntegration.cs#L420), [DisableFileAssociation](private/save-hook/core/WindowsIntegration.cs#L500), [TryDeleteDefaultAndEmptyKey](private/save-hook/core/WindowsIntegration.cs#L628)
-- **우선순위** Medium
-- **신뢰도** Confirmed · 소스 흐름 확인, 실제 사용자 레지스트리 변경 미실행
-- **문제** 런처가 이전에 `.hwp` 기본값을 만들었다는 백업 표시만 보고 해제할 때 현재 확장자 기본값을 삭제한다. 삭제 전에 그 값이 여전히 런처가 만든 ProgID와 같은지 비교하지 않는다.
-- **발생 조건** 처음에 `.hwp` 매핑이 없어서 런처가 HKCU 기본값을 만들고, 이후 프로그램·설치 관리자가 채택한 다른 ProgID로 그 기본값이 바뀌며 오래된 ProgID 열기 명령은 여전히 래퍼인 경우다. 이 조건은 Windows의 보호된 UserChoice 해시 변경과 구별된다.
-- **영향** 런처 연동을 해제했을 때 이후 설정한 HKCU 기본 연결을 잃을 수 있다. 다른 시스템 연결로 돌아가거나 기본 앱 재지정이 필요해질 수 있다.
-- **근거** `CreatedExtensionMapping`은 불리언이고 삭제 헬퍼에 비교할 이전 ProgID를 넘기지 않는다. 현재 명령이 외부 앱이면 보존하는 분기는 확장자의 기본값이 아니라 해당 ProgID의 열기 명령을 검사한다.
-- **반증 확인** ProgID별 백업과 타 앱이 바꾼 열기 명령을 보존하는 처리, 빈 키만 지우는 처리까지 확인했다. 이들 모두 현재 `.hwp` 기본값을 비교하지 않는다. 기존 보존 테스트는 ProgID 열기 명령 변경을 시험한다.
-- **호출/영향 범위** GUI 연동 토글 → `DisableFileAssociation → TryDeleteDefaultAndEmptyKey` → 사용자 레지스트리와 이후 탐색기 문서 열기.
-- **권장 수정 방향** 생성 당시의 기본값을 복구 기록에 포함하고 현재 값이 일치할 때만 지운다. 연동 활성화·복구·해제에서 공유 기록과 레지스트리 변경을 직렬화한다.
-- **필요한 회귀 테스트** 격리된 레지스트리 prefix에서 처음 매핑이 없는 상태로 활성화한 뒤 기본값만 다른 ProgID로 바꾼다. 해제 후 바뀐 매핑이 유지돼야 한다. 매핑이 계속 원래 값이면 정상 제거돼야 한다.
+- **위치:** [App.xaml.cs:49-65](private/save-hook/gui/App.xaml.cs#L49-L65), [UpdateInstaller.cs:382-409](private/save-hook/core/UpdateInstaller.cs#L382-L409) `RecoverAfterParentExit`, [SaveHookLauncher.cs:436-453](private/save-hook/core/SaveHookLauncher.cs#L436-L453) `StartSingleInstance`
+- **우선순위:** Low
+- **신뢰도:** Confirmed (코드 흐름)
+- **문제:** 업데이트가 중단돼 복구가 대기 중이면, `App_Startup`은 `--open`을 해석하기 전에 복구 도우미로 넘긴다. 복구는 `StartSingleInstance(IsHangulRunningInSession)` 안에서만 진행된다. 한글이 떠 있으면 `HangulAlreadyRunningException`이 나서 `"recovery-required"`가 되고, 재실행하지 않는다. 함께 넘긴 문서 인자는 버려진다. 표시되는 문구는 영어 하드코딩 문자열 `"Close the running Hangul instance before starting another."`다. 업데이트 적용(`Apply`) 중 한글이 실행돼 있는 경우에도 같은 영어 문구가 대화상자에 그대로 나온다.
+- **발생 조건:** 업데이트가 중단된 뒤(전원 차단, 강제 종료) 사용자가 시작 메뉴로 한글을 열어 둔 채 문서를 더블클릭하는 경우다.
+- **영향:** 사용자가 한글을 닫을 때까지 런처, 바로가기, 더블클릭으로 문서를 열 수 없다. 원인을 알기 어려운 영어 문구만 보인다. 한글을 닫으면 복구할 수 있다.
+- **근거:** `App_Startup`의 분기 순서(`CanRelaunch` 검사가 `ParseOpenArgs`보다 먼저다), `ApplyUpdate`의 재실행 조건, `StartSingleInstance`의 예외 문자열.
+- **반증 확인:** 한글이 프로파일러 DLL을 잡고 있으면 롤백할 수 없으므로, 실행 중 검사 자체는 타당하다. 문제는 문서 인자를 버리는 것과 안내 문구다. GUI의 `RunOperation`은 이 예외를 한국어 상태 문구로 바꾸지만, 업데이트 도우미 경로는 `result.Message`를 그대로 표시한다.
+- **호출/영향 범위:** `App_Startup`(모든 실행 경로) → `LaunchRecoveryHelper` → `RecoverAfterParentExit`. `Apply`도 같은 예외 문자열을 그대로 보여 준다.
+- **권장 수정 방향:** 업데이트 도우미에서 `HangulAlreadyRunningException`을 한국어 안내("한글을 모두 닫은 뒤 런처를 다시 실행하세요")로 바꾼다. 복구가 실패하면 넘겨받은 문서 경로를 대화상자에 표시하거나, 한글을 닫은 뒤 다시 시도하는 선택지를 준다. `StartSingleInstance`의 메시지 자체를 한국어로 바꾸는 방법도 있다.
+- **필요한 회귀 테스트:** `isRunning`이 true를 돌려주는 가짜로 `RecoverAfterParentExit`에 해당하는 경로를 실행한다. 결과 문구에 영어 문자열이 없어야 하고, 결과 상태는 `recovery-required`여야 한다. 저널은 그대로 남아 다음 실행에서 복구할 수 있어야 한다.
+
+---
 
 ## 5. Potential Functional Gaps
 
-| 판단 | 안정성 또는 기능 범위 | 근거 및 확인 조건 |
-|---|---|---|
-| Confirmed Gap | 내보내기 취소와 종료 제어 | `HwpxExport.ExportAsync`는 전경 STA 스레드를 시작하고 COM 호출의 취소·시간 제한을 받지 않는다. 창 닫기는 ReJIT 관찰만 취소한다. 승인 대기 또는 COM 응답 중단 시 창을 닫아도 작업 스레드와 실행 뮤텍스가 남을 수 있다. 이번에 실제 COM 중단은 유도하지 않았다. [Thread.IsBackground 문서](https://learn.microsoft.com/en-us/dotnet/api/system.threading.thread.isbackground?view=netframework-4.8) |
-| Confirmed Gap | 업데이트 다운로드의 전체 완료 시한 | `Download`는 요청·읽기 시간 제한과 크기 제한을 두지만 GUI는 취소 토큰을 전달하지 않는다. 각 읽기가 시한 안에 조금씩 데이터를 받으면 설치 작업이 오래 잠길 수 있다. 전체 제한·취소 UI 및 네트워크 장애 재현 테스트가 없다. [HttpWebRequest.ReadWriteTimeout 문서](https://learn.microsoft.com/dotnet/api/system.net.httpwebrequest.readwritetimeout) |
-| Confirmed Gap | 배포 스모크의 확인 범위 | 헬퍼는 PE 분류와 `--smoke`를 확인하며 이 옵션은 프로파일러 파일 존재만 검사한다. WPF 창의 XAML 로딩, CLR의 x86 DLL 로드, 2024 COM 호출은 이 검사로 보증되지 않는다. |
-| Likely Gap | 저장 유지 대상과 변환 엔진 차이의 UI 확인 | GUI에서 고른 `Hwp.exe`와 내보내기에 쓰이는 Windows 등록 COM 서버가 서로 다른 설치본일 수 있다. 문서와 CLI `list`에 근거가 있으나 GUI 내보내기 결과는 사용한 엔진을 표시하지 않는다. 다중 설치에서 어느 버전으로 변환했는지 알 수 있도록 개선할 여지가 있다. |
-| 추정 | 2024 제보 원인 및 다른 에디션의 저장 결과 | 공식 빌드와 경로는 확인했다. 해당 2024 바이너리, 제보 단계와 오류 문구가 없어 원인을 내보내기 또는 프로파일러 문제로 단정할 수 없다. 테스트 파일로 경로 탐지를 확인한 결과를 실제 저장 호환성 근거로 사용하지 않는다. |
+| 구분 | 내용 |
+|---|---|
+| Confirmed Gap | 업데이트 도우미(`update-*\helper`)와 복구 도우미(`recovery-*`) 폴더는 `PruneStaging`이 7일 뒤에 정리한다. 그런데 이 정리는 `Stage`(다음 업데이트 다운로드)에서만 호출된다. 업데이트가 없으면 남은 폴더가 계속 쌓인다. 크기가 작아 영향은 미미하다. |
+| Confirmed Gap | 실제 한글 없이는 ReJIT 적용, COM 내보내기, 실제 업데이트 교체를 자동으로 검증할 수 없다. 181개 테스트는 판정 로직과 가짜 프로세스 수준까지만 다룬다. 문서(`VERSION-COMPATIBILITY.md`)에 수동 검증 항목으로 남아 있다. |
+| Likely Gap | `updates/latest.json`의 `expires_at`는 서명 시점부터 1년이다(현재 2027-11-29). 매니페스트는 릴리스 태그 때만 다시 서명된다. 1년 동안 릴리스가 없으면 모든 설치본이 시작 시 "매니페스트가 만료됐습니다"를 표시하고 자동 업데이트가 멈춘다. 갱신 절차나 예약 워크플로가 없다. |
+| Likely Gap | 투명 실행 상태 판정은 실행 중인 Hwp.exe에 이 런처의 프로파일러 DLL 이름이 있는지만 본다. DLL 경로는 확인하지 않는다(`HasModule`이 이름으로 비교). 다른 위치의 런처 사본이 띄운 한글도 "적용됨"으로 본다. 그 사본이 같은 빌드라면 결과는 같지만, 오래된 사본이면 판정과 실제 동작이 다를 수 있다. |
+| 추정 | `GetState`의 `OtherInstallation` 판정은 대소문자만 무시한 문자열 비교다. 사용자가 8.3 짧은 이름, SUBST 드라이브, 정션 경로로 Hwp.exe를 지정하면, 같은 설치본인데도 "다른 한글이 실행 중"으로 판정돼 더블클릭이 거부될 수 있다. |
+| 추정 | 원래 열기 명령이 `%1`을 따옴표 없이 쓰는 ProgId라면, 래퍼가 그 인자를 그대로 이어 받는다. Explorer가 공백 포함 경로를 여러 인자로 쪼개 넘기면, 래퍼가 각각을 따로 따옴표로 감싸 Hwp.exe에 전달하므로 문서를 열지 못할 수 있다. 한글 2022 기본 명령은 `"%1"`로 보여 해당하지 않을 가능성이 높다. |
+
+---
 
 ## 6. Documentation Mismatches
 
-| 문서 | 설명과 실제 구현의 차이 |
-|---|---|
-| `README.md`의 호환성 FAQ | 2018·2020·2024 등에서 변환 코드 구조가 같다고 읽힌다. 실제 구현은 실행 파일마다 x86 CLR·시그니처·IL 지문을 검사하며, 해당 세 버전의 실설치본은 검증하지 않았다. |
-| `README.md`의 더블클릭 연동 | 이미 열린 한글에 문서가 바로 열리고 저장 모드가 적용된다는 설명은 설치본 불일치, 기존 일반 실행, 뮤텍스 대기 실패에서 달라진다. 준비 요청과 적용 확인의 차이도 남는다. |
-| `README.md` 및 `docs/BUILD.md`의 업데이트 | 모든 파일을 되돌린다는 표현은 포착한 오류에서 수행하는 최선 노력의 롤백보다 강하다. 프로세스 중단은 catch에 도달하지 않고 복원 중 오류는 코드도 별도로 보고한다. |
-| `docs/BUILD.md`의 자동 탐지 | 다른 설치본 개수를 표시한다고 적혀 있지만, 현재 창은 경로 목록과 선택 상태를 표시한다. |
-| `CLAUDE.md`, `AGENTS.md` | 저장소에서 비교할 파일을 찾지 못했다. 대화로 주어진 작업 규칙은 별도로 적용했다. |
+- **코드 주석과 동작 불일치:** [RejitStatus.cs:41](private/save-hook/core/RejitStatus.cs#L41) `Prune`의 "실행 중인 한글이 쓰고 있는 파일은 건너뛴다"는 실제와 다르다(ISSUE-001).
+- **README 업데이트 FAQ:** "복구에 실패하면 도우미가 오류와 작업 경로를 표시합니다"는 `Replace`의 실패 경로에서만 맞다(`복구 작업 폴더 {work}` 포함). 시작 시 복구 도우미(`RecoverAfterParentExit`)는 `error.Message`만 표시하므로, `MoveFileEx` 실패처럼 경로가 없는 메시지에서는 작업 경로가 나오지 않는다.
+- **README 업데이트 FAQ:** "시작할 때 GitHub의 업데이트 정보를 확인"은 대체로 맞다. 다만 직전 업데이트 결과를 표시하는 시작에서는 `Window_Loaded`가 확인을 건너뛴다. 기능상 영향은 작다.
+- **저장소 규칙 문서:** 이 감사 요청이 참조한 `CLAUDE.md`·`AGENTS.md`는 저장소에 없다.
+- 그 밖의 README·`docs/BUILD.md` 설명(설정 위치, 연동 대상 확장자, 해제 시 소유권 확인, 내보내기 보존 동작, `--smoke` 범위, 서명 형식)은 코드와 일치한다.
+
+---
 
 ## 7. Recommended Fix Plan
 
 ### Phase 1 — Immediate
 
-1. **ISSUE-001**의 적용 직전 검증을 추가하고 검증된 파일 목록과 설치 대상의 연결을 확인한다.
-2. **ISSUE-002**의 다중 작업 격리, 설치 경로별 잠금, 중단 후 복구 기록을 구현한다.
-3. **ISSUE-003**의 설치 트리 와일드카드 삭제를 제거하고 이번 작업의 임시 파일만 정리한다.
+1. **ISSUE-001:** `RejitLog.Prune`에서 살아 있는 Hwp.exe(PID와 시작 시각 일치)의 로그를 보존한다. 문서를 넘기고 바로 끝난 실행의 로그는 바로 정리해 쌓이지 않게 한다.
+2. **ISSUE-003:** 프로파일러 로그를 공유 가능한 모드(`_wfsopen` + `_SH_DENYNO` 또는 `CreateFileW`의 공유 플래그)와 재시도로 쓴다. 런처는 `FileShare.ReadWrite`로 읽는다. `failed`가 유실되면 실패가 "대기 중"으로 보이는 안전 문제이므로 우선한다.
+3. **ISSUE-002:** 오토메이션 서버 PID를 기록하고, 취소·시간 초과·watchdog 때 PID와 시작 시각을 확인한 뒤 정리한다.
 
 ### Phase 2 — Stability
 
-- **ISSUE-004**의 저장 상태 판정에 기존 프로세스와 새 프로세스의 ReJIT 증거를 연결한다.
-- **ISSUE-005**의 확장자 기본값 비교 및 연동 등록·해제·자동 복구 직렬화를 적용한다.
-- COM 내보내기 취소와 종료 경계를 마련하고, 업데이트 다운로드에 전체 시한과 작업 단위 취소를 추가한다.
+4. **ISSUE-004:** 커밋 이후 `Retire` 실패를 성공으로 처리하고, 남은 폴더는 다음 시작에 정리한다.
+5. **ISSUE-005:** 업데이트·복구 도우미의 영어 예외 문구를 한국어 안내로 바꾸고, 복구 실패 시 문서 인자 처리를 개선한다.
+6. 매니페스트 만료 전에 다시 서명하는 절차나 예약 워크플로를 추가한다(Gap).
+7. 모든 시작 경로에서 `PruneStaging`을 실행해 도우미 폴더가 쌓이지 않게 한다(Gap).
 
 ### Phase 3 — Structural
 
-- 스테이징, 설치 교체, 검증 및 복구를 작업 식별자 중심으로 연결하고, 독립적으로 실패를 주입할 수 있도록 경계를 분리한다.
-- 릴리스 스모크와 실제 한글 설치본을 쓰는 검증을 분리한다. 빌드·에디션·아키텍처·COM 등록 서버·저장 결과를 같은 검증 기록에 남긴다.
-- 문서가 설명하는 성공 조건을 실제 확인 가능한 단계와 일치시킨다.
+8. 실행 상태 판정을 "로그 파일 존재"에 기대지 않게 한다. 예를 들어 프로파일러가 프로세스별 이름 있는 이벤트나 공유 메모리로 상태를 노출하면 로그 정리, 유실, PID 재사용 문제를 함께 줄일 수 있다.
+9. `GetState`의 경로 비교를 정규화된 실제 경로(`GetFinalPathNameByHandle`) 기준으로 바꾼다.
+10. 한글 실기 검증(ReJIT, 내보내기, 업데이트 중단)을 체크리스트 기반의 반자동 스크립트로 묶는다.
+
+---
 
 ## 8. Test Recommendations
 
-| 종류 | 입력과 조건 | 기대 결과 |
+| 유형 | 입력 조건 | 기대 결과 |
 |---|---|---|
-| Unit | HWP 5 헤더가 있으나 `DocInfo`가 비었거나, 중복 엔트리가 있는 HWPX | 형식 확인에서 실패하고 내보내기 검증에서 출력 이름이 생성되지 않는다. 기존 회귀 사례로 유지한다. |
-| Unit / Regression | HWPX 원본과 같은 이름의 기존 출력, 또는 변환 도중 다른 프로세스가 먼저 만든 결과 | 원본과 기존 출력 SHA-256이 동일하고 이번 변환의 임시 파일만 정리된다. |
-| Integration | 정상 서명 파일과 적용 전에 검증이 끊긴 파일 집합을 각 임시 설치에서 비교 | 검증이 끊긴 쪽은 실행·교체하지 않고 정상 패키지만 적용된다. ISSUE-001 |
-| Concurrency / Recovery | 같은 사용자에서 두 런처가 동시에 스테이징하고 한쪽을 파일 이동 직후 중단 | 실행 중 payload를 건드리지 않고 재시작 시 깨끗한 설치로 복구되며 결과가 작업별로 남는다. ISSUE-002 |
-| Regression | 기존 파일명이 업데이트 임시 파일 패턴과 일치하는 상태에서 스모크를 실패시키거나 정리 단계에 IO 오류를 주입 | 기존 파일을 보존하고 최초 실패와 롤백 결과가 모두 남는다. ISSUE-003 |
-| End-to-End | 실제 교육기관용 2022에서 ON/OFF로 동일한 HWP 복사본을 편집하고, ON에서 기존 HWPX도 편집 | ON은 HWP에 기록되고 로그에 적용 확인이 남는다. OFF는 원래 HWP를 보존하고 별도 HWPX를 생성한다. 기존 HWPX는 HWPX를 유지한다. |
-| End-to-End / Regression | `--open`으로 이미 열린 한글에 문서를 전달하며 모듈 발견 후 ReJIT 실패 또는 조회 불가 상태를 주입 | 현재 상태에 맞는 안내가 나와야 하며 실패·조회 불가를 적용 완료로 취급하지 않는다. ISSUE-004 |
-| Platform-specific | 임시 HKCU prefix에서 사용자 확장자 값을 다르게 바꾸고 연동을 해제한다. Windows x64 및 ARM64 에뮬레이션에서 각각 확인한다. | 변경한 기본값은 유지되고 런처가 소유한 래퍼만 복구된다. ISSUE-005 |
-| Integration | 테스트 HTTPS 스트림이 읽기 시한마다 데이터를 조금씩 보내거나 한글 승인 창이 대기 상태에 머문다. | 전체 시한·취소가 동작하고 결과가 게시되지 않으며 다음 실행과 내보내기가 가능하다. |
-| Platform-specific | 2018·2020·2024의 실설치본에서 경로, CLR 유형과 아키텍처, COM 서버, OFF 대조군을 기록한다. | 탐지 결과와 실제 저장 형식을 구분한다. 지원 판정을 통과한 빌드만 복사본으로 ON 저장을 시험하고 정확한 에디션과 빌드를 기록한다. |
+| Unit (ISSUE-001) | 로그 201개. 가장 오래된 파일에 현재 PID와 현재 시각의 `request-accepted`·`il-installed`·`compiled` 줄. `Prune(maxFiles: 200)` | 그 파일이 남는다. `ReadRunning(현재 프로세스, token)` == `Applied`. 다른 오래된 파일은 지워진다 |
+| Unit (ISSUE-001) | 같은 조건에서 PID는 같지만 줄의 시각이 현재 프로세스 시작보다 이전(PID 재사용) | 보존 대상이 아니므로 지워진다 |
+| Integration (ISSUE-003) | 리더가 `FileShare.Read`로 로그를 연 상태에서 프로파일러와 같은 공유 모드로 한 줄 추가, 리더 해제 | 파일에 줄이 존재한다. 런처의 `ReadStatus`가 그 상태를 반환한다 |
+| Concurrency (ISSUE-003) | 쓰기 스레드가 상태 줄 1,000개를 쓰는 동안 150ms마다 `File.ReadAllLines` | 1,000줄이 모두 기록된다 |
+| Integration (ISSUE-002) | 가짜 도우미가 "서버" 자식 프로세스 PID를 기록한 뒤 대기. `WaitForWorker(timeout: 100ms)` | 도우미와 기록된 서버 모두 종료된다. `IOException` 메시지가 반환된다 |
+| Integration (ISSUE-002) | 위와 같고 서버 PID의 시작 시각이 기록과 다름 | 서버를 종료하지 않는다 |
+| Regression (ISSUE-004) | `ReplaceFiles` 성공 경로의 smoke 콜백에서 `work\backup` 안 파일을 열어 두고, 반환 후 해제 | 결과 `applied`. 설치 파일은 새 버전. `HasPendingRecovery` false. 다음 `Recover` 호출이 남은 폴더를 정리한다 |
+| Regression (ISSUE-005) | 저널만 있고 커밋이 없는 설치 폴더 + `isRunning = () => true` | 결과 `recovery-required`, 한국어 안내, 저널 보존. 이후 `isRunning = false`로 호출하면 `rolled-back` |
+| E2E (핵심 흐름, 수동) | 한글 2022 교육기관용: 더블클릭으로 첫 실행 → 저장 → 두 번째 문서 더블클릭 → 저장 | 두 문서 모두 HWP 5. 두 번째 실행에서 경고 없음 |
+| E2E (ISSUE-001, 수동) | 한글을 켠 채 바로가기로 210번 실행(스크립트) → 문서 더블클릭 | 경고 없이 열린다(수정 후). 현재는 확인 대화상자가 뜬다 |
+| E2E (ISSUE-002, 수동) | 내보내기 중 파일 접근 승인 창에서 [작업 취소] | 작업 관리자에 Hwp.exe가 남지 않는다. 바로 다음 내보내기가 `busy` 없이 진행된다 |
+| E2E (업데이트, 수동) | 도우미가 백업을 마친 직후 프로세스를 강제 종료 → 런처 실행 | 복구 도우미가 이전 설치를 복원하고 런처가 다시 열린다 |
+| Platform-specific | `TEMP`가 8.3 경로인 계정, 비ASCII 사용자 이름, OneDrive 리디렉션 바탕화면 | 내보내기 도우미의 경로 검사 통과, 바로가기 생성·판정 정상 |
+| Platform-specific | 설치 폴더가 SUBST 드라이브나 정션 아래 | 더블클릭이 `OtherInstallation`으로 거부되지 않는다(정규화 후) |
+
+---
 
 ## 9. Final Assessment
 
-| 평가 항목 | 등급 | 근거 |
+| 항목 | 평가 | 근거 |
 |---|---|---|
-| Functional Correctness | Acceptable | 2022 검증 경로와 핵심 로컬 테스트가 통과했다. 투명 실행의 상태 판정과 다른 에디션 실기가 남아 있다. |
-| Runtime Stability | Needs Work | 한글 시작 경계의 뮤텍스가 있으나 업데이트 작업 간 생명주기와 COM 종료 제어에 공백이 있다. |
-| Data Integrity | High Risk | 내보내기는 원본과 기존 출력 파일을 보존한다. 업데이트 실패 후 정리가 이미 있던 파일을 지울 수 있고 중단 복구가 없다. |
-| Error Resilience | Needs Work | 파일·실행·서명 오류 처리와 정상 롤백은 존재한다. 작업 강제 종료, 전체 시한, 공유 상태 복구는 보완이 필요하다. |
-| Cross-platform Robustness | Acceptable | Windows 전용 범위에서 평가했다. 이번에 ARM64 호스트의 x64 빌드 검사를 수행했다. 네이티브 x64 Windows의 별도 실기, macOS, Linux는 이번 감사 범위 밖이다. |
-| Test Confidence | Acceptable | 163개가 실패·건너뜀 없이 통과했다. 헬퍼 인계 경계, 중단 복구, 다중 설치 실기 및 실제 COM 대기 시험이 부족하다. |
+| Functional Correctness | **Good** | 탐지, 계획, 실행, 연동, 업데이트, 내보내기의 주 흐름이 의도대로 구현돼 있다. 새로 찾은 문제는 장기 사용이나 중단 같은 경계 조건이다. |
+| Runtime Stability | **Acceptable** | 뮤텍스, 잠금, 시간 제한이 갖춰져 있다. 다만 로그 정리로 인한 오경보(ISSUE-001)와 내보내기 후 남는 한글(ISSUE-002)이 장시간·중단 시나리오에서 사용성을 떨어뜨린다. |
+| Data Integrity | **Good** | 업데이트는 저널과 백업으로 롤백할 수 있다. 연동 해제는 소유권을 확인한다. 내보내기는 덮어쓰지 않는다. 데이터 손상 경로를 찾지 못했다. |
+| Error Resilience | **Acceptable** | 예외 경계는 넓게 잡혀 있다. 하지만 커밋된 업데이트를 실패로 보고하거나(ISSUE-004) 영어 문구를 노출하는(ISSUE-005) 등 보고가 부정확한 곳이 있다. |
+| Cross-platform Robustness | **Acceptable** | 설계상 Windows 전용이다. Windows 안에서도 경로 정규화(8.3, SUBST, 정션)는 문자열 비교에 머문다(추정). |
+| Test Confidence | **Acceptable** | 181/181 통과. 업데이트 트랜잭션, 서명, 연동 소유권까지 단위·통합 테스트가 있다. 반면 실제 한글, COM, 프로파일러 로그 동시성, 장기 로그 정리는 자동 테스트 밖이다. |
 
 **실제로 먼저 수정할 문제 3개**
 
-1. 업데이트 적용 직전에 서명과 적용 파일을 검증한다.
-2. 같은 설치에 대한 업데이트를 직렬화하고 중단에 대비한 복구 상태를 디스크에 남긴다.
-3. 롤백 후 정리는 해당 작업이 만든 임시 경로로 제한한다.
+1. **[ISSUE-001]** 실행 중인 한글의 로그를 정리 대상에서 뺀다. 오래 켜 둔 한글에서 더블클릭할 때마다 뜨는 오경보를 없앤다.
+2. **[ISSUE-003]** 프로파일러 로그를 공유 모드로 쓰고 재시도한다. `failed` 유실로 실패한 한글이 정상으로 보이는 경로를 막는다.
+3. **[ISSUE-002]** 내보내기 취소·시간 초과 때 COM으로 띄운 Hwp.exe를 확인한 뒤 정리한다. 보이지 않는 한글이 이후 작업을 막지 않게 한다.
 
-## 10. 조치 결과 (v1.4.0)
+---
 
-**조치일** 2026년 11월 29일. 아래 항목은 v1.4.0에 반영했다. `Build-Local.ps1` 전체 빌드(x86 프로파일러 빌드·배포 DLL 프로브 포함)와 자가 테스트 **181/181 통과**로 확인했다.
+## 10. 조치 결과 (v1.4.1)
+
+이 보고서의 제안을 v1.4.1에 반영했다. `Build-Local.ps1` 전체(x86 프로파일러 빌드, 배포 DLL 프로브 `RESULT: PASS`, GUI 게시, CLI 빌드)와 테스트 **199/199 통과**를 확인했다. 실제 한글에서의 확인 항목은 [실기 검증 체크리스트](docs/MANUAL-VERIFICATION.md)로 옮겼다.
 
 | 항목 | 조치 | 회귀 테스트 |
 |---|---|---|
-| ISSUE-001 | 도우미가 작업 폴더의 서명된 매니페스트를 다시 검증하고, 해시를 확인한 같은 ZIP 핸들에서만 추출한다. 작업 폴더·설치 경로·설치된 런처 동일성·ZIP 안 런처 버전을 적용 직전에 대조하고, 교체 전 시작 검사를 수행한다. | `apply trust: *`, `apply: helper resolves only a Stage work folder` |
-| ISSUE-002 | 작업별 GUID 폴더와 `lease` 잠금, 설치 폴더별 배타 잠금(`.hwpsavehook-update.lock`)을 둔다. 교체 전 백업과 `journal`을 디스크에 기록하고 `committed`가 없으면 다음 실행에서 복구 도우미가 되돌린다. 7일이 지난 미사용 작업만 정리한다. | `apply recovery: *`, `apply: same installation is serialized…`, `apply: staging cleanup keeps an active job…` |
-| ISSUE-003 | 설치 트리 와일드카드 삭제를 제거했다. 복구는 journal에 기록된 경로만 되돌리며, 링크·작업 폴더 경로를 거부한다. 복구 실패는 원래 오류와 함께 `recovery-required`로 보고한다. | `apply: successful update replaces files and keeps unrelated ones`, `apply: failed smoke check rolls back every file`, `apply: stale backups…` |
-| ISSUE-004 | `--open`이 `Unknown`·`SomeUnhooked`를 사용자 확인 대상으로 삼고, 새 프로세스의 ReJIT 상태를 PID·시작 시각·토큰으로 최대 12초 확인한다. 실패·미관찰은 적용 완료로 표시하지 않는다. | `transparent: *`, `ReJIT: *` |
-| ISSUE-005 | 해제 시 `.hwp` 기본값이 런처가 만든 ProgID와 같을 때만 지운다. 등록·해제·자동 복구는 사용자별 뮤텍스로 직렬화한다. | `assoc: disable preserves a newer extension default`, `assoc: disable removes only the extension default it created` |
-| 내보내기 취소·종료 | COM 호출을 별도 도우미 프로세스로 분리하고 2분 시한·취소 시 도우미를 종료한다. 도우미 자체에도 감시 타이머가 있다. 성공 시 사용한 오토메이션 버전을 표시한다. | `export: cancellation…`, `export: deadline…` |
-| 다운로드 전체 시한 | 매니페스트 30초·ZIP 2분의 전체 시한과 GUI **[작업 취소]**를 추가했다. | `download: *` |
-| 배포 스모크 | `--smoke`가 XAML 초기화와 설정 XML·PE 구조를 확인한다. 로컬·CI 빌드는 배포 x86 DLL을 실제 로드해 프로브한다. CI 스모크에 30초 시한을 둔다. | 빌드 단계 |
-| 문서 불일치 | README·BUILD·VERSION-COMPATIBILITY의 호환성, 더블클릭, 업데이트 롤백, 설치본 목록 설명을 구현에 맞췄다. | — |
+| ISSUE-001 | `RejitLog.Prune`이 같은 세션에서 실행 중인 Hwp.exe의 PID·시작 시각과 맞는 로그를 보존한다. 문서를 기존 창으로 넘기고 끝난 `--open` 실행의 로그는 즉시 지운다. | 실행 중 로그 보존, PID 재사용 로그 삭제, 시작 시각 미확인 시 보존, 보존 로그의 `Applied` 판정, 전달 실행 로그 삭제 |
+| ISSUE-002 | 내보내기 도우미가 COM 생성 전후 Hwp.exe 목록 차이로 오토메이션 서버(정확히 하나일 때만)의 PID·시작 시각을 `Open` 전에 기록한다. 부모는 결과가 `ok`가 아니면(취소·시간 초과·비정상 종료) 그 프로세스를 확인 후 종료한다. watchdog도 종료 전에 정리한다. | 모호한 목록 미기록, 단일 서버 기록, PID 재사용 시 미종료, 기록된 프로세스 종료, 기록 없음 |
+| ISSUE-003 | 프로파일러 로그를 `_wfsopen(..., _SH_DENYNO)`로 열고 실패하면 5ms 간격으로 최대 20회 재시도한다. 런처는 `FileShare.ReadWrite | Delete`로 읽는다. | 읽는 중 추가 쓰기 가능, 쓰는 중 읽기 가능 (프로파일러 자체는 배포 DLL 프로브로 빌드·로드 확인) |
+| ISSUE-004 | 커밋 후 `Retire` 실패는 결과를 바꾸지 않는다(`applied`). `Retire`는 이름 변경을 짧게 재시도한다. GUI 시작 시 `CleanupCommitted`가 남은 작업 폴더를 정리한다. | 백업 파일을 잡은 채 커밋 → `applied`·복구 대기 없음, 시작 정리로 폴더 제거 |
+| ISSUE-005 | `StartSingleInstance` 문구를 한국어로 바꿨다. 복구 도우미는 한글 실행 중이면 열려던 문서를 표시하고 [확인]으로 다시 시도한다. 성공하면 그 문서로 런처를 다시 연다. 복구 실패 문구에 작업 폴더 경로를 넣었다. | 단일 실행 거부 문구 한국어 확인 |
+| Gap: 도우미 폴더 누적 | GUI 시작 시 `PruneStaging`을 실행한다(7일 경과·lease 확인). | 기존 스테이징 정리 테스트 |
+| Gap: 매니페스트 만료 | `.github/workflows/renew-manifest.yml`이 매월 만료 90일 전부터 같은 릴리스 ZIP의 해시를 확인하고 다시 서명해 main에 게시한다. | 워크플로(수동 `force` 실행 지원) |
+| Gap: 프로파일러 경로 | 로드된 모듈의 경로가 이 런처의 DLL과 같은 파일이거나 내용이 같을 때만 "적용됨"으로 본다. | `FileIdentity` 테스트 |
+| 추정: 경로 정규화 | `OtherInstallation` 판정을 볼륨 일련번호·파일 인덱스 비교로 바꿨다. | 다른 표기 같은 파일, 별도 파일, 없는 경로 |
+| 추정: 따옴표 없는 `%1` | 래퍼 명령에서 단독 `%1`·`%L`을 `"%1"`로 감싼다. 기존에 감싼 명령은 연동을 다시 켤 때 갱신된다. | `%1`·`%L`·`%10`·`%1x` 변환 |
+| 문서 | `Prune` 주석, README·BUILD·`updates/README.md`의 업데이트·로그·내보내기 설명, 직전 업데이트 결과 표시 후에도 새 버전 확인(문구는 유지). | — |
 
-**남은 범위**: 2018·2020·2024 실설치본의 저장·내보내기 실기, 2024 제보 오류 재현, 실제 강제 종료 주입 실기는 이번 조치에서도 수행하지 않았다.
+**보류한 항목 — Phase 3 #8 (상태 판정을 로그 대신 프로세스 간 신호로 바꾸기).** 이 변경은 프로파일러와 런처 사이의 프로토콜을 새로 만드는 일이다. 그런데 실제 한글에서 ReJIT 경로를 검증할 수 없는 환경이라, 이번에는 로그 경로의 신뢰성(ISSUE-001·003)을 보강하는 데서 멈췄다. 실기 검증 환경에서 따로 진행할 것을 권한다.

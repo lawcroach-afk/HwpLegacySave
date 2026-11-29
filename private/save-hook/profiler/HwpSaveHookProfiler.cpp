@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdarg>
 #include <mutex>
+#include <share.h>
 #include <string>
 
 #include "Target.h"
@@ -49,8 +50,16 @@ try
     std::lock_guard<std::mutex> lock(g_logMutex);
     static std::wstring path = LogPath();
     if (path.empty()) return;
+    // _wfopen_s는 공유하지 않는 핸들을 연다. 런처가 상태를 읽는 순간과 겹치면 열기가 실패해
+    // 상태 줄(예: failed)이 사라진다. 읽기·쓰기 공유로 열고, 그래도 잠겨 있으면 잠시 재시도한다.
     FILE* fp = nullptr;
-    if (_wfopen_s(&fp, path.c_str(), L"a+, ccs=UTF-8") != 0 || fp == nullptr)
+    for (int attempt = 0; attempt < 20; ++attempt)
+    {
+        fp = _wfsopen(path.c_str(), L"a+, ccs=UTF-8", _SH_DENYNO);
+        if (fp != nullptr) break;
+        Sleep(5);
+    }
+    if (fp == nullptr)
     {
         return;
     }

@@ -98,13 +98,32 @@ public partial class App : Application
 
         string helper = WindowsIntegration.GetCurrentLauncherExecutablePath();
         bool recovering = args[0] == "--recover-update";
-        UpdateResult result = recovering
-            ? UpdateInstaller.RecoverAfterParentExit(helper, installDir, parent, parentStart)
-            : UpdateInstaller.Apply(helper, installDir, parent, parentStart, SaveHookLauncher.IsHangulRunningInSession);
-        if (result.Status is "failed" or "recovery-required")
+        int forwardIndex = Array.IndexOf(args, "--forward");
+        string[] forwardedArgs = forwardIndex < 0 ? [] : args.Skip(forwardIndex + 1).ToArray();
+        UpdateResult result;
+        while (true)
         {
-            MessageBox.Show(result.Message ?? "업데이트를 완료하지 못했습니다.", Title,
-                MessageBoxButton.OK, MessageBoxImage.Warning);
+            result = recovering
+                ? UpdateInstaller.RecoverAfterParentExit(helper, installDir, parent, parentStart)
+                : UpdateInstaller.Apply(helper, installDir, parent, parentStart, SaveHookLauncher.IsHangulRunningInSession);
+            if (result.Status is not ("failed" or "recovery-required")) break;
+
+            if (!recovering)
+            {
+                MessageBox.Show(result.Message ?? "업데이트를 완료하지 못했습니다.", Title,
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                break;
+            }
+
+            // 복구가 끝나야 문서를 열 수 있다. 한글을 닫고 다시 시도할 기회를 주고, 열려던 문서를 알려 준다.
+            var (isOpenMode, documents) = SaveHookSettings.ParseOpenArgs(forwardedArgs);
+            string pending = isOpenMode && documents.Length > 0
+                ? $"\n\n열려던 문서: {string.Join(", ", documents)}\n복구가 끝나면 이 문서를 엽니다."
+                : "";
+            MessageBoxResult answer = MessageBox.Show(
+                $"{result.Message ?? "중단된 업데이트를 복구하지 못했습니다."}{pending}\n\n한글을 닫은 뒤 [확인]을 누르면 다시 시도합니다.",
+                Title, MessageBoxButton.OKCancel, MessageBoxImage.Warning);
+            if (answer != MessageBoxResult.OK) break;
         }
         if (args.Contains("--relaunch") && result.Status is ("applied" or "rolled-back" or "recovered") &&
             UpdateInstaller.CanRelaunch(installDir))
@@ -112,9 +131,7 @@ public partial class App : Application
             string launcher = Path.Combine(installDir, "HwpSaveHook.exe");
             try
             {
-                int forwarded = Array.IndexOf(args, "--forward");
-                string arguments = forwarded < 0 ? "" :
-                    string.Join(" ", args.Skip(forwarded + 1).Select(UpdateInstaller.QuoteArgument));
+                string arguments = string.Join(" ", forwardedArgs.Select(UpdateInstaller.QuoteArgument));
                 using Process? restarted = Process.Start(new ProcessStartInfo(launcher, arguments)
                     { UseShellExecute = false, WorkingDirectory = installDir });
             }
@@ -212,6 +229,8 @@ public partial class App : Application
                             Title, MessageBoxButton.OK, MessageBoxImage.Warning);
                         return 5;
                     }
+                    // 문서를 기존 창으로 넘기고 끝난 실행의 로그는 다시 쓰이지 않는다. 쌓이면 실행 중인 한글의 로그 보존 한도를 잠식한다.
+                    RejitLog.TryDelete(log);
                 }
             }
             return 0;

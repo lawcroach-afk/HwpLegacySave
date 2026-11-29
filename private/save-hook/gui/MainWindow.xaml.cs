@@ -61,16 +61,18 @@ public partial class MainWindow : Window
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
+        string installDirectory = AppDomain.CurrentDomain.BaseDirectory;
+        _ = Task.Run(() => UpdateInstaller.CleanupAfterStart(installDirectory));
         await Scan();
-        UpdateResult? previous = UpdateInstaller.ConsumeResult(AppDomain.CurrentDomain.BaseDirectory);
+        UpdateResult? previous = UpdateInstaller.ConsumeResult(installDirectory);
         if (previous is not null)
         {
             ActivityStatus.Text = previous.Status == "applied"
                 ? $"{previous.Version} 버전으로 업데이트했습니다."
                 : $"업데이트를 완료하지 못했습니다. {previous.Message}";
-            return;
         }
-        await CheckForUpdate(userInitiated: false);
+        // 직전 업데이트 결과를 보여 준 경우에도 새 버전 확인은 한다. 버튼만 바꾸고 결과 문구는 덮지 않는다.
+        await CheckForUpdate(userInitiated: false, keepStatus: previous is not null);
     }
     private async void Scan_Click(object sender, RoutedEventArgs e) => await Scan();
 
@@ -321,7 +323,7 @@ public partial class MainWindow : Window
         await InstallUpdate(_pendingUpdate);
     }
 
-    private async Task CheckForUpdate(bool userInitiated)
+    private async Task CheckForUpdate(bool userInitiated, bool keepStatus = false)
     {
         if (!UpdateInstaller.IsConfigured)
         {
@@ -345,7 +347,7 @@ public partial class MainWindow : Window
                 token.ThrowIfCancellationRequested();
                 _pendingUpdate = manifest;
                 UpdateButton.Content = manifest is null ? "업데이트 확인" : $"{FormatVersion(manifest.Version)} 설치";
-                if (!userInitiated && _busy) return; // 진행 중인 작업의 안내 문구를 덮지 않는다.
+                if (!userInitiated && (_busy || keepStatus)) return; // 진행 중인 작업이나 직전 결과의 안내 문구를 덮지 않는다.
                 if (manifest is not null)
                 {
                     ActivityStatus.Text = $"새 버전 {FormatVersion(manifest.Version)}이 있습니다. '{UpdateButton.Content}'를 눌러 설치하세요.";
@@ -359,7 +361,7 @@ public partial class MainWindow : Window
             catch (ManifestExpiredException error) when (!userInitiated)
             {
                 // 만료는 설정 문제가 아니라 방치하면 구버전에 머무르므로 한 번만 알린다.
-                if (!_busy) ActivityStatus.Text = $"업데이트 정보를 확인할 수 없습니다. {error.Message}";
+                if (!_busy && !keepStatus) ActivityStatus.Text = $"업데이트 정보를 확인할 수 없습니다. {error.Message}";
             }
             catch (Exception error) when (!userInitiated && error is IOException or InvalidDataException or FormatException
                                           or System.Security.Cryptography.CryptographicException or InvalidOperationException

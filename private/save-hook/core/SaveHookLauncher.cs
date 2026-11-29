@@ -439,11 +439,11 @@ public static class SaveHookLauncher
         bool ownsMutex;
         try { ownsMutex = mutex.WaitOne(TimeSpan.FromSeconds(3)); }
         catch (AbandonedMutexException) { ownsMutex = true; }
-        if (!ownsMutex) throw new HangulAlreadyRunningException("A Hangul launch is already in progress.");
+        if (!ownsMutex) throw new HangulAlreadyRunningException("한글 시작, HWP 내보내기 또는 업데이트가 진행 중입니다. 작업이 끝난 뒤 다시 시도하세요.");
 
         try
         {
-            if (isRunning()) throw new HangulAlreadyRunningException("Close the running Hangul instance before starting another.");
+            if (isRunning()) throw new HangulAlreadyRunningException("실행 중인 한글이 있습니다. 열린 문서를 저장하고 한글을 모두 닫은 뒤 다시 시도하세요.");
             return start();
         }
         finally

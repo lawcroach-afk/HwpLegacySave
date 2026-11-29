@@ -64,13 +64,19 @@ public static class HangulProcesses
     internal static bool LooksLikeHangulInstance(Process instance) =>
         LooksLikeHangulExecutable(HwpInstallations.TryGetProcessPath(instance.Id));
 
-    public static RunningHangulState GetState() => GetState(ProfilerModuleName, requireCompilation: true);
+    public static RunningHangulState GetState() =>
+        GetState(ProfilerModuleName, requireCompilation: true, expectedProfilerPath: SaveHookLauncher.DefaultProfilerPath);
 
     internal static RunningHangulState GetStateForPath(string path, int? targetToken = null) =>
-        GetState(ProfilerModuleName, path, targetToken, requireCompilation: targetToken is not null);
+        GetState(ProfilerModuleName, path, targetToken, requireCompilation: targetToken is not null,
+            expectedProfilerPath: SaveHookLauncher.DefaultProfilerPath);
 
+    /// <param name="expectedProfilerPath">
+    /// 지정하면 로드된 프로파일러가 이 런처의 DLL(같은 파일 또는 같은 내용)인지도 확인한다.
+    /// 다른 위치의 오래된 런처 사본이 띄운 한글을 "적용됨"으로 단정하지 않는다.
+    /// </param>
     internal static RunningHangulState GetState(string profilerModuleName, string? selectedPath = null,
-        int? targetToken = null, bool requireCompilation = false)
+        int? targetToken = null, bool requireCompilation = false, string? expectedProfilerPath = null)
     {
         int session;
         using (Process current = Process.GetCurrentProcess()) session = current.SessionId;
@@ -88,8 +94,8 @@ public static class HangulProcesses
                     // 같은 이름의 다른 프로그램은 한글 상태 판정에서 뺀다.
                     path = HwpInstallations.TryGetProcessPath(instance.Id);
                     if (!LooksLikeHangulExecutable(path)) continue;
-                    if (selectedPath is not null && path is not null &&
-                        !string.Equals(path, selectedPath, StringComparison.OrdinalIgnoreCase))
+                    // 문자열이 달라도 8.3 이름·SUBST·정션으로 같은 파일을 가리킬 수 있다.
+                    if (selectedPath is not null && path is not null && !FileIdentity.SameFile(path, selectedPath))
                         return RunningHangulState.OtherInstallation;
                 }
                 catch (Exception error) when (error is InvalidOperationException or Win32Exception)
@@ -98,9 +104,11 @@ public static class HangulProcesses
                 }
 
                 any = true;
-                bool? hooked = HasModule(instance.Id, profilerModuleName);
+                bool? hooked = HasModule(instance.Id, profilerModuleName, out string? modulePath);
                 if (hooked == false) unhooked = true;
                 if (hooked is null || (selectedPath is not null && path is null)) unknown = true;
+                if (hooked == true && expectedProfilerPath is not null &&
+                    !FileIdentity.SameFileOrContents(modulePath, expectedProfilerPath)) unknown = true;
                 if (hooked == true && requireCompilation)
                 {
                     int token = targetToken ?? (path is null ? null : HwpBuildInspector.Inspect(path).TargetToken)
@@ -124,8 +132,12 @@ public static class HangulProcesses
     }
 
     /// <summary>프로세스에 이름이 같은 모듈이 있으면 true, 없으면 false, 읽지 못하면 null.</summary>
-    internal static bool? HasModule(int processId, string moduleName)
+    internal static bool? HasModule(int processId, string moduleName) => HasModule(processId, moduleName, out _);
+
+    /// <summary>모듈을 찾으면 그 전체 경로도 돌려준다.</summary>
+    internal static bool? HasModule(int processId, string moduleName, out string? modulePath)
     {
+        modulePath = null;
         for (int attempt = 0; attempt < 5; attempt++)
         {
             IntPtr snapshot = CreateToolhelp32Snapshot(SnapModule | SnapModule32, (uint)processId);
@@ -150,6 +162,7 @@ public static class HangulProcesses
                     if (string.Equals(entry.Module, moduleName, StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(Path.GetFileName(entry.ExePath), moduleName, StringComparison.OrdinalIgnoreCase))
                     {
+                        modulePath = string.IsNullOrWhiteSpace(entry.ExePath) ? null : entry.ExePath;
                         return true;
                     }
                     entry.Size = (uint)Marshal.SizeOf<ModuleEntry32>();

@@ -20,6 +20,7 @@ expires_at=<UTC ISO-8601>
 - 개인키는 저장소에 두지 않습니다. GitHub 저장소 Secret `HWPSAVEHOOK_UPDATE_PRIVATE_KEY`에만 등록합니다.
 - 공개키는 `private/save-hook/core/UpdateInstaller.cs`의 `PublicKeyBase64`에 들어 있습니다. 키를 바꾸면 이전 버전 런처는 새 매니페스트를 받아들이지 않습니다. 그때는 수동 업데이트를 안내해야 합니다.
 - 서명하지 않은 임시 매니페스트를 커밋하지 마세요.
+- `expires_at`은 서명 시점부터 1년입니다. 릴리스가 오래 없어도 만료되지 않도록 `.github/workflows/renew-manifest.yml`이 매월 1일 확인합니다. 만료까지 90일 미만이면 같은 릴리스 ZIP을 내려받아 해시가 매니페스트와 같은지 확인한 뒤 만료 시각만 새로 서명해 main에 커밋합니다. Actions에서 `force`를 켜고 수동 실행할 수도 있습니다.
 
 직접 서명하려면 다음 명령을 씁니다.
 
