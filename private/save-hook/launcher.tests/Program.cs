@@ -709,6 +709,34 @@ if (args is ["--cli", string dotnet, string cli])
         Check("assoc: every wrapped ProgId is cleaned up",
             extraProgIds.All(progId => Microsoft.Win32.Registry.CurrentUser.OpenSubKey($@"{testRegistryRoot}\{progId}") is null));
 
+        string[] repairProgIds = [testProgId, .. extraProgIds];
+        string[] beforeRepair =
+        [
+            WindowsIntegration.BuildWrapperCommand(launcherExe),
+            WindowsIntegration.BuildWrapperCommand(otherLauncherExe),
+            hncCommand,
+        ];
+        string RepairKey(string progId) => $@"{testRegistryRoot}\{progId}\shell\open\command";
+        for (int i = 0; i < repairProgIds.Length; i++)
+        {
+            using var command = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RepairKey(repairProgIds[i]))!;
+            command.SetValue(null, beforeRepair[i]);
+        }
+        string? ReadRepairCommand(string progId)
+        {
+            using var command = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RepairKey(progId));
+            return command?.GetValue(null) as string;
+        }
+        Check("assoc repair: writes only the ProgId that needs repair",
+            WindowsIntegration.RepairAssociationCommands(launcherExe, settingsDir, testRegistryRoot, repairProgIds) &&
+            ReadRepairCommand(repairProgIds[0]) == beforeRepair[0] &&
+            ReadRepairCommand(repairProgIds[1]) == beforeRepair[1] &&
+            ReadRepairCommand(repairProgIds[2]) == WindowsIntegration.BuildWrapperCommand(launcherExe, hncCommand) &&
+            !WindowsIntegration.RepairAssociationCommands(launcherExe, settingsDir, testRegistryRoot, repairProgIds));
+        foreach (string progId in repairProgIds)
+            Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree($@"{testRegistryRoot}\{progId}", false);
+        File.Delete(backupFile);
+
         // 다른 앱이 그 사이 명령을 바꿨으면 끌 때 덮어쓰지 않는다.
         const string foreignCommand = @"""C:\Other\Viewer.exe"" ""%1""";
         WindowsIntegration.EnableFileAssociation(launcherExe, settingsDir, testRegistryRoot, testProgId, hasExistingSystemMapping: true);
@@ -820,6 +848,15 @@ if (args is ["--cli", string dotnet, string cli])
             File.Exists(liveLog) && !File.Exists(reusedPid) && !File.Exists(other));
         Check("logs: a running Hangul's kept log still reports its applied state",
             RejitLog.ReadStatusForStart(RejitLog.ReadLines(liveLog), 4242, 0x06000244, liveStart) == RejitStatus.Applied);
+        File.SetLastWriteTime(liveLog, liveStart.AddSeconds(4));
+        for (int i = 0; i < RejitLog.MaxFiles; i++)
+        {
+            string newer = Path.Combine(liveDir, $"hwp-unrelated-{i}.log");
+            File.WriteAllText(newer, Line(liveStart.AddSeconds(5), 777, "failed"));
+            File.SetLastWriteTime(newer, liveStart.AddSeconds(5));
+        }
+        Check("logs: status lookup includes a retained log beyond the newest 200",
+            RejitLog.ReadRunning(liveDir, 4242, 0x06000244, liveStart) == RejitStatus.Applied);
         Check("logs: unreadable start time keeps every log of that PID",
             RejitLog.BelongsToRunningProcess(reusedPid, new Dictionary<int, DateTime> { [4242] = DateTime.MinValue }));
 
@@ -977,23 +1014,57 @@ if (args is ["--cli", string dotnet, string cli])
             SavedFileInspector.Inspect(compound("foreign.hwp", wrongSignature, [1])).Kind == SavedFileKind.Unknown);
 
         string published = Path.Combine(dir, "변환 결과.hwp");
-        Check("export: malformed Base64 leaves no result", !Try(() => HwpxExport.PublishHwp("invalid%", published)) &&
+        void DecodeAndPublish(string encoded)
+        {
+            using var decoded = new MemoryStream();
+            HwpxExport.DecodeHwp(encoded, decoded);
+            decoded.Position = 0;
+            HwpxExport.PublishHwp(decoded, published);
+        }
+        Check("export: malformed Base64 leaves no result", !Try(() => DecodeAndPublish("invalid%")) &&
             !File.Exists(published));
+        using (var decoded = new MemoryStream())
+        {
+            byte[] expectedPayload = RandomNumberGenerator.GetBytes(65_539);
+            HwpxExport.DecodeHwp(Convert.ToBase64String(expectedPayload, Base64FormattingOptions.InsertLineBreaks), decoded);
+            Check("export: decodes Base64 across buffer boundaries", decoded.ToArray().SequenceEqual(expectedPayload));
+            Check("export: rejects data after a padded block",
+                !Try(() => HwpxExport.DecodeHwp(new string('A', 16_380) + "AA==AAAA", decoded)));
+        }
         string malformed = Convert.ToBase64String(File.ReadAllBytes(hwp));
         Check("export: invalid compound bytes leave no result or temporary file",
-            !Try(() => HwpxExport.PublishHwp(malformed, published)) && !File.Exists(published) &&
+            !Try(() => DecodeAndPublish(malformed)) && !File.Exists(published) &&
             Directory.GetFiles(dir, ".hwp-export-*.tmp").Length == 0);
         byte[] expectedHwp = File.ReadAllBytes(valid);
         string encoded = Convert.ToBase64String(expectedHwp) + "\0\0";
-        HwpxExport.PublishHwp(encoded, published);
+        DecodeAndPublish(encoded);
         Check("export: valid HWP data with a BSTR terminator is published unchanged",
             File.ReadAllBytes(published).SequenceEqual(expectedHwp));
         bool refusedOverwrite = false;
-        try { HwpxExport.PublishHwp(encoded, published); }
+        try { DecodeAndPublish(encoded); }
         catch (IOException) { refusedOverwrite = true; }
         Check("export: an existing destination survives the final move",
             refusedOverwrite && File.ReadAllBytes(published).SequenceEqual(expectedHwp) &&
             Directory.GetFiles(dir, ".hwp-export-*.tmp").Length == 0);
+        string canceledPath = Path.Combine(dir, "canceled.hwp");
+        using (var cancelCopy = new CancellationTokenSource())
+        using (var payload = new ObservedPayload(expectedHwp, cancelCopy.Cancel))
+        {
+            bool canceled = false;
+            try { HwpxExport.PublishHwp(payload, canceledPath, cancelCopy.Token); }
+            catch (OperationCanceledException) { canceled = true; }
+            Check("export: cancellation while copying leaves no output or partial file",
+                canceled && !File.Exists(canceledPath) && Directory.GetFiles(dir, ".hwp-export-*.tmp").Length == 0);
+        }
+        string appeared = Path.Combine(dir, "appeared.hwp");
+        using (var payload = new ObservedPayload(expectedHwp, () => File.WriteAllText(appeared, "keep")))
+        {
+            bool refused = false;
+            try { HwpxExport.PublishHwp(payload, appeared); }
+            catch (IOException) { refused = true; }
+            Check("export: destination created during copy is preserved",
+                refused && File.ReadAllText(appeared) == "keep" && Directory.GetFiles(dir, ".hwp-export-*.tmp").Length == 0);
+        }
 
         string hwpx = Path.Combine(dir, "saved.hwpx");
         using (var zip = ZipFile.Open(hwpx, ZipArchiveMode.Create))
@@ -1306,6 +1377,11 @@ if (args is ["--cli", string dotnet, string cli])
                 exited && interrupted.ExitCode == 77 && UpdateTransaction.HasPendingRecovery(install) &&
                 File.ReadAllText(Path.Combine(install, "HwpSaveHook.exe")) == "new-exe");
         }
+        bool started = false;
+        bool blocked = false;
+        try { UpdateTransaction.UseRuntimeFiles(install, () => started = true); }
+        catch (InvalidOperationException) { blocked = true; }
+        Check("apply recovery: an already-open caller cannot launch against pending recovery", blocked && !started);
         using (UpdateTransaction.Acquire(install))
         {
             Check("apply recovery: interrupted transaction restores originals and removes only new files",
@@ -1313,6 +1389,19 @@ if (args is ["--cli", string dotnet, string cli])
                 File.ReadAllText(Path.Combine(install, "HwpSaveHook.exe")) == "old-exe" &&
                 !File.Exists(Path.Combine(install, "LICENSE")) && File.ReadAllText(unrelated) == "keep this");
         }
+        Check("apply recovery: the runtime guard permits launch after recovery",
+            UpdateTransaction.UseRuntimeFiles(install, () => started = true) && started);
+        Check("apply: launching holds the same installation lock used by replacement",
+            UpdateTransaction.UseRuntimeFiles(install, () =>
+            {
+                try
+                {
+                    using var competing = UpdateTransaction.OpenExclusive(
+                        Path.Combine(install, ".hwpsavehook-update.lock"), TimeSpan.FromMilliseconds(100));
+                    return false;
+                }
+                catch (IOException) { return true; }
+            }));
 
         using (UpdateTransaction.Acquire(install))
         {
@@ -1368,6 +1457,14 @@ if (args is ["--cli", string dotnet, string cli])
         UpdateTransaction.CleanupCommitted(install);
         Check("apply: startup cleanup removes a committed leftover work folder",
             !Directory.Exists(updateWork) && File.ReadAllText(Path.Combine(install, "HwpSaveHook.exe")) == "new-exe");
+        string retired = updateWork + "-retired-" + Guid.NewGuid().ToString("N");
+        string nonTransactionFolder = updateWork + "-retired-not-a-transaction";
+        Directory.CreateDirectory(retired);
+        Directory.CreateDirectory(nonTransactionFolder);
+        File.WriteAllText(Path.Combine(retired, "backup"), "left over");
+        UpdateTransaction.CleanupCommitted(install);
+        Check("apply: startup retries retired cleanup and keeps unrelated directories",
+            !Directory.Exists(retired) && Directory.Exists(nonTransactionFolder));
 
         // ISSUE-003: 예전 실패분의 백업은 다음 업데이트가 지우면 안 된다.
         string staleBackup = Path.Combine(install, ".update-backup-old");
@@ -1451,33 +1548,39 @@ using (Process worker = StartSelf("--self-sleep"))
 }
 
 {
-    // 오토메이션 한글은 DCOM이 띄워 도우미의 자식이 아니다. 기록한 PID·시작 시각이 맞을 때만 종료한다.
-    string exportDir = NewTempDir();
+    using Process unrelated = StartSelf("--self-sleep");
+    using Process worker = StartSelf("--self-sleep");
+    using var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+    bool cancellationReported = false;
+    try { HwpxExport.WaitForWorker(worker, cancel.Token, TimeSpan.FromSeconds(5)); }
+    catch (HwpxExportCanceledException error) { cancellationReported = error.Message.Contains(HwpxExport.CleanupNotice); }
     try
     {
-        string record = Path.Combine(exportDir, HwpxExport.ServerRecordName);
-        HwpxExport.RecordServer(record, new Dictionary<int, long> { [1] = 10 },
-            new Dictionary<int, long> { [1] = 10, [2] = 20, [3] = 30 });
-        Check("export: ambiguous new processes are not recorded", !File.Exists(record));
-        HwpxExport.RecordServer(record, new Dictionary<int, long> { [1] = 10 },
-            new Dictionary<int, long> { [1] = 10, [2] = 20 });
-        Check("export: the single new automation process is recorded", File.ReadAllText(record) == "2\n20");
-        File.Delete(record);
-
-        using (Process server = StartSelf("--self-sleep"))
-        {
-            File.WriteAllText(record, $"{server.Id}\n{server.StartTime.ToUniversalTime().Ticks + 1}");
-            bool spared = !HwpxExport.TerminateRecordedServer(record) && !server.HasExited;
-            File.WriteAllText(record, $"{server.Id}\n{server.StartTime.ToUniversalTime().Ticks}");
-            bool terminated = HwpxExport.TerminateRecordedServer(record) && server.WaitForExit(5000);
-            if (!server.HasExited) server.Kill();
-            Check("export: a reused PID is not terminated", spared);
-            Check("export: the recorded automation process is terminated after cancellation", terminated);
-        }
-        Check("export: a missing record terminates nothing",
-            !HwpxExport.TerminateRecordedServer(Path.Combine(exportDir, "none")));
+        Check("export: cancellation reports uncertain cleanup and leaves independent processes alive",
+            cancellationReported && worker.HasExited && !unrelated.HasExited);
     }
-    finally { Directory.Delete(exportDir, recursive: true); }
+    finally
+    {
+        if (!unrelated.HasExited) unrelated.Kill();
+        if (!worker.HasExited) worker.Kill();
+    }
+
+    bool released = false;
+    var result = HwpxExport.WithAutomationCleanup(() => "converted",
+        () => throw new COMException("quit"), () => released = true);
+    Check("export: COM Quit failure preserves the conversion and reports unresolved cleanup",
+        result.Value == "converted" && released && result.CleanupWarning == HwpxExport.CleanupNotice);
+
+    bool quit = false;
+    released = false;
+    var originalError = new InvalidOperationException("conversion");
+    bool failurePreserved = false;
+    try
+    {
+        HwpxExport.WithAutomationCleanup<string>(() => throw originalError, () => quit = true, () => released = true);
+    }
+    catch (InvalidOperationException error) { failurePreserved = ReferenceEquals(error, originalError); }
+    Check("export: conversion error still calls COM Quit and release", failurePreserved && quit && released);
 }
 
 {
@@ -1556,6 +1659,15 @@ static bool Try(Action action)
 Console.WriteLine();
 Console.WriteLine($"{total - failures}/{total} passed, {failures} failed.");
 return failures == 0 ? 0 : 1;
+
+internal sealed class ObservedPayload(byte[] bytes, Action firstRead) : MemoryStream(bytes)
+{
+    public override int Read(byte[] buffer, int offset, int count)
+    {
+        if (Position == 0) firstRead();
+        return base.Read(buffer, offset, count);
+    }
+}
 
 internal static class CompoundFileFixture
 {

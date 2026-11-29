@@ -15,6 +15,7 @@ internal static class UpdateTransaction
     private const string OwnerName = "HwpSaveHook.update";
     private const string JournalName = "journal";
     private const string CommitName = "committed";
+    private const string RetiredPrefix = WorkName + "-retired-";
 
     internal static FileStream Acquire(string directory) =>
         OpenExclusive(Path.Combine(directory, WorkName + ".lock"), TimeSpan.FromSeconds(10));
@@ -36,6 +37,28 @@ internal static class UpdateTransaction
     {
         string work = Path.Combine(directory, WorkName);
         return File.Exists(Path.Combine(work, JournalName)) && !File.Exists(Path.Combine(work, CommitName));
+    }
+
+    internal static T UseRuntimeFiles<T>(string directory, Func<T> action)
+    {
+        // Both runtime and update paths take the installation lock before the session mutex.
+        using FileStream? installLock = AcquireRuntimeLock(directory);
+        if (HasPendingRecovery(directory))
+            throw new InvalidOperationException("중단된 업데이트를 복구해야 합니다. 이 런처를 닫고 다시 실행한 뒤 문서를 여세요.");
+        return action();
+    }
+
+    private static FileStream? AcquireRuntimeLock(string directory)
+    {
+        string path = Path.Combine(directory, WorkName + ".lock");
+        try { return OpenExclusive(path, TimeSpan.FromSeconds(3)); }
+        catch (UnauthorizedAccessException)
+        {
+            // A standard user can run a protected installation even without permission to create the lock.
+            // If an update has created it, a read handle still excludes a writer.
+            try { return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read); }
+            catch (FileNotFoundException) { return null; }
+        }
     }
 
     internal static UpdateResult Replace(string target, string version, Func<string, bool> smoke, Action<string> prepare)
@@ -167,7 +190,7 @@ internal static class UpdateTransaction
     private static void Retire(string work)
     {
         // 커밋/롤백 기록을 유지한 채 먼저 이름을 바꾼다. 부분 삭제가 작업의 상태를 바꾸지 않는다.
-        string retired = work + "-retired-" + Guid.NewGuid().ToString("N");
+        string retired = Path.Combine(Path.GetDirectoryName(work)!, RetiredPrefix + Guid.NewGuid().ToString("N"));
         for (int attempt = 0; ; attempt++)
         {
             try
@@ -188,12 +211,24 @@ internal static class UpdateTransaction
     internal static void CleanupCommitted(string directory)
     {
         string work = Path.Combine(directory, WorkName);
-        if (!File.Exists(Path.Combine(work, CommitName))) return;
         try
         {
+            string[] retired = Directory.GetDirectories(directory, RetiredPrefix + "*", SearchOption.TopDirectoryOnly);
+            if (retired.Length == 0 && !File.Exists(Path.Combine(work, CommitName))) return;
             // 시작을 늦추지 않도록 잠금은 잠깐만 기다린다. 업데이트가 진행 중이면 다음 기회에 정리한다.
             using FileStream installLock = OpenExclusive(Path.Combine(directory, WorkName + ".lock"), TimeSpan.FromMilliseconds(300));
             if (File.Exists(Path.Combine(work, CommitName))) Recover(directory);
+            foreach (string folder in retired)
+            {
+                string suffix = Path.GetFileName(folder).Substring(RetiredPrefix.Length);
+                if (!Guid.TryParseExact(suffix, "N", out _)) continue;
+                try
+                {
+                    RejectReparsePoint(folder);
+                    Directory.Delete(folder, recursive: true);
+                }
+                catch (Exception error) when (IsFileFailure(error)) { }
+            }
         }
         catch (Exception error) when (IsFileFailure(error)) { }
     }

@@ -217,7 +217,8 @@ public partial class App : Application
 
             string? log = plan.Hooked ? RejitLog.NewPath() : null;
             TransparentLaunchResult result = await Task.Run(() =>
-                SaveHookLauncher.LaunchTransparent(plan, forwardedArgs, log, approvedUnverifiedState));
+                UpdateTransaction.UseRuntimeFiles(AppDomain.CurrentDomain.BaseDirectory,
+                    () => SaveHookLauncher.LaunchTransparent(plan, forwardedArgs, log, approvedUnverifiedState)));
             using Process child = result.Process;
             if (log is not null)
             {

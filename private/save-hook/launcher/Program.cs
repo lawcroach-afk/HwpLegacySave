@@ -275,16 +275,17 @@ internal static class LauncherCli
                 var worker = new ProcessStartInfo(host);
                 if (string.Equals(Path.GetFileNameWithoutExtension(host), "dotnet", StringComparison.OrdinalIgnoreCase))
                     worker.ArgumentList.Add(Assembly.GetExecutingAssembly().Location);
-                string? version = HwpxExport.ExportAsync(args[1], args[2], worker, cancellation.Token).GetAwaiter().GetResult();
-                Console.Error.WriteLine(version is null ? "Hancom automation version unavailable." : $"Hancom automation {version}");
+                HwpxExportResult result = HwpxExport.ExportAsync(args[1], args[2], worker, cancellation.Token).GetAwaiter().GetResult();
+                Console.Error.WriteLine(result.Version is null ? "Hancom automation version unavailable." : $"Hancom automation {result.Version}");
+                if (result.CleanupWarning is not null) Console.Error.WriteLine(result.CleanupWarning);
             }
             finally { Console.CancelKeyPress -= cancel; }
             Console.WriteLine(Path.GetFullPath(args[2]));
             return 0;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException error)
         {
-            Console.Error.WriteLine("Export cancelled.");
+            Console.Error.WriteLine(error is HwpxExportCanceledException ? error.Message : "Export cancelled.");
             return 130;
         }
         catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException

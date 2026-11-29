@@ -555,7 +555,8 @@ public partial class MainWindow : Window
             }
 
             string? log = useHook ? RejitLog.NewPath() : null;
-            Process process = SaveHookLauncher.Launch(plan, profilerLog: log);
+            Process process = await Task.Run(() => UpdateTransaction.UseRuntimeFiles(AppDomain.CurrentDomain.BaseDirectory,
+                () => SaveHookLauncher.Launch(plan, profilerLog: log)));
             if (log is null)
             {
                 using (process)
@@ -671,11 +672,11 @@ public partial class MainWindow : Window
         await RunCancellableOperation(async token =>
         {
             ActivityStatus.Text = "HWP로 내보내는 중입니다. 한글에서 파일 접근을 물으면 허용하세요.";
-            string? version;
+            HwpxExportResult result;
             try
             {
                 var worker = new ProcessStartInfo(WindowsIntegration.GetCurrentLauncherExecutablePath());
-                version = await HwpxExport.ExportAsync(source.FileName, destination.FileName, worker, token);
+                result = await HwpxExport.ExportAsync(source.FileName, destination.FileName, worker, token);
             }
             catch (HangulAlreadyRunningException)
             {
@@ -687,8 +688,9 @@ public partial class MainWindow : Window
                 ActivityStatus.Text = error.Message;
                 return;
             }
-            string engine = version is null ? "한글 오토메이션 버전을 확인할 수 없습니다." : $"한글 오토메이션 {version}";
+            string engine = result.Version is null ? "한글 오토메이션 버전을 확인할 수 없습니다." : $"한글 오토메이션 {result.Version}";
             ActivityStatus.Text = $"HWP 파일을 저장했습니다. {destination.FileName}\n{engine}";
+            if (result.CleanupWarning is not null) ActivityStatus.Text += $"\n{result.CleanupWarning}";
         });
     }
 
@@ -728,9 +730,10 @@ public partial class MainWindow : Window
             _cancellableOperation = cancellation;
             CancelOperationButton.Visibility = Visibility.Visible;
             try { await action(cancellation.Token); }
-            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            catch (OperationCanceledException error) when (cancellation.IsCancellationRequested)
             {
-                if (!_shutdown.IsCancellationRequested) ActivityStatus.Text = "작업을 취소했습니다.";
+                if (!_shutdown.IsCancellationRequested)
+                    ActivityStatus.Text = error is HwpxExportCanceledException ? error.Message : "작업을 취소했습니다.";
             }
             finally
             {

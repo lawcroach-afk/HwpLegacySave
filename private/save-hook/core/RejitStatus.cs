@@ -175,21 +175,28 @@ public static class RejitLog
         try
         {
             DateTime start = process.StartTime;
-            var files = new DirectoryInfo(Folder).EnumerateFiles("hwp-*.log")
-                .Where(file => file.LastWriteTime >= start.AddSeconds(-1))
-                .OrderByDescending(file => file.LastWriteTime).Take(MaxFiles);
-            foreach (FileInfo file in files)
-            {
-                try
-                {
-                    RejitStatus status = ReadStatusForStart(ReadLines(file.FullName), process.Id, token, start);
-                    if (status != RejitStatus.NotObserved) return status;
-                }
-                catch (IOException) { }
-            }
+            return ReadRunning(Folder, process.Id, token, start);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or
                                       InvalidOperationException or Win32Exception or System.Security.SecurityException) { }
+        return RejitStatus.NotObserved;
+    }
+
+    internal static RejitStatus ReadRunning(string folder, int pid, int token, DateTime start)
+    {
+        var files = new DirectoryInfo(folder).EnumerateFiles("hwp-*.log")
+            .Where(file => file.LastWriteTime >= start.AddSeconds(-1))
+            .OrderByDescending(file => file.LastWriteTime);
+        foreach (FileInfo file in files)
+        {
+            try
+            {
+                RejitStatus status = ReadStatusForStart(ReadLines(file.FullName), pid, token, start);
+                if (status != RejitStatus.NotObserved) return status;
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
         return RejitStatus.NotObserved;
     }
 

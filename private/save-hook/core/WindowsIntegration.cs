@@ -400,10 +400,21 @@ public static class WindowsIntegration
     public static bool RepairFileAssociation(string launcherExePath, string? settingsDirectory = null) =>
         WithAssociationLock(() =>
         {
-            if (!NeedsAssociationRepair(launcherExePath, settingsDirectory)) return false;
-            EnableAssociationCore(launcherExePath, settingsDirectory, null, null, null);
-            return true;
+            if (!IsFileAssociationOptedIn(settingsDirectory) ||
+                GetFileAssociationStatus(launcherExePath) == IntegrationStatus.PointsElsewhere) return false;
+            return RepairAssociationCommands(launcherExePath, settingsDirectory, DefaultClassesPrefix, FindHangulProgIds());
         });
+
+    internal static bool RepairAssociationCommands(string launcherExePath, string? settingsDirectory,
+        string prefix, IEnumerable<string> progIds)
+    {
+        string[] targets = progIds.Where(progId => CommandNeedsRepair(
+            ReadUserKeyDefault($@"{prefix}\{progId}\shell\open\command"), launcherExePath)).ToArray();
+        if (targets.Length == 0) return false;
+        EnableAssociationCore(launcherExePath, settingsDirectory, prefix, null, true, targets);
+        if (prefix == DefaultClassesPrefix) NotifyShellAssociationChanged();
+        return true;
+    }
 
     public static void EnableFileAssociation(
         string launcherExePath,
@@ -418,14 +429,19 @@ public static class WindowsIntegration
         });
 
     private static void EnableAssociationCore(string launcherExePath, string? settingsDirectory,
-        string? classesSubKeyPrefix, string? customProgId, bool? hasExistingSystemMapping)
+        string? classesSubKeyPrefix, string? customProgId, bool? hasExistingSystemMapping,
+        IReadOnlyList<string>? repairTargets = null)
     {
         string prefix = classesSubKeyPrefix ?? DefaultClassesPrefix;
         (string resolvedProgId, bool existingMapping) = ResolveHwpProgId();
         bool hasMapping = hasExistingSystemMapping ?? existingMapping;
 
         var progIds = new List<string>();
-        if (customProgId is not null)
+        if (repairTargets is not null)
+        {
+            progIds.AddRange(repairTargets);
+        }
+        else if (customProgId is not null)
         {
             progIds.Add(customProgId);
         }
@@ -454,6 +470,7 @@ public static class WindowsIntegration
             string commandKeyPath = $@"{prefix}\{progId}\shell\open\command";
             using RegistryKey? oldCommand = Registry.CurrentUser.OpenSubKey(commandKeyPath);
             string? currentCommand = oldCommand?.GetValue(null) as string;
+            if (repairTargets is not null && !CommandNeedsRepair(currentCommand, launcherExePath)) continue;
             bool alreadyWrapped = currentCommand is not null && IsWrapperCommand(currentCommand);
 
             if (!alreadyWrapped && !backup.Any(entry => string.Equals(entry.ProgId, progId, StringComparison.OrdinalIgnoreCase)))

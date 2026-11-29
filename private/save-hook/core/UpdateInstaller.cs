@@ -266,12 +266,13 @@ public static class UpdateInstaller
             if (!SameFileContents(helper, installedExe))
                 throw new InvalidDataException("설치된 런처가 변경되었습니다. 새로 열린 런처에서 다시 시도하세요.");
 
-            UpdateTransaction.Recover(target);
             UpdateManifest manifest = ReadSignedManifest(work, PublicKeyBase64, CurrentVersion);
             version = manifest.Version.ToString();
             using FileStream archive = OpenVerifiedArchive(work, manifest);
-            UpdateResult result = SaveHookLauncher.StartSingleInstance(isHangulRunning,
-                () => UpdateTransaction.Replace(target, version, RunSmoke, incoming =>
+            UpdateResult result = SaveHookLauncher.StartSingleInstance(isHangulRunning, () =>
+            {
+                UpdateTransaction.Recover(target);
+                return UpdateTransaction.Replace(target, version, RunSmoke, incoming =>
                 {
                     ExtractPackage(archive, incoming);
                     string? fileVersion = FileVersionInfo.GetVersionInfo(Path.Combine(incoming, RequiredFiles[0])).FileVersion;
@@ -280,7 +281,8 @@ public static class UpdateInstaller
                         throw new InvalidDataException("ZIP 안 런처 버전과 서명된 버전이 일치하지 않습니다.");
                     if (!RunSmoke(Path.Combine(incoming, RequiredFiles[0])))
                         throw new InvalidDataException("업데이트 파일이 설치 전 시작 검사를 통과하지 못했습니다.");
-                }));
+                });
+            });
             WriteResult(target, result);
             return result;
         }

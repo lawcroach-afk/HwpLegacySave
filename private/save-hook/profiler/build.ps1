@@ -1,8 +1,8 @@
 ﻿<#
   HwpSaveHookProfiler x86 빌드 스크립트 (설계 §8-1).
   - 대상 Hwp.exe가 x86이므로 프로파일러도 x86으로 빌드한다.
-  - CLR 프로파일링 헤더(cor.h/corprof.h 등)는 저장소에 동봉하지 않는다.
-    inc/README.md 따라 dotnet/runtime(MIT)에서 inc/ 로 벤더링한 뒤 실행하라.
+  - 저장소의 inc/에 동봉된 CLR 프로파일링 헤더를 사용한다.
+    헤더 출처와 갱신 방법은 inc/README.md를 참조한다.
   사용법:  powershell.exe -NoProfile -ExecutionPolicy Bypass -File build.ps1
 #>
 [CmdletBinding()]
