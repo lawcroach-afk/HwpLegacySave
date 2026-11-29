@@ -125,7 +125,12 @@ public partial class App : Application
                 Title, MessageBoxButton.OKCancel, MessageBoxImage.Warning);
             if (answer != MessageBoxResult.OK) break;
         }
-        if (args.Contains("--relaunch") && result.Status is ("applied" or "rolled-back" or "recovered") &&
+        // "failed"는 설치 파일을 바꾸기 전에 멈춘 경우다(한글 실행 중, 검증 실패 등). 이전 런처가 이미 종료됐으면
+        // 그대로 다시 열어 사용자가 닫힌 런처를 직접 찾지 않게 한다. 이전 런처가 아직 살아 있으면(대기 시간 초과) 열지 않는다.
+        bool unchangedAfterFailure = !recovering && result.Status == "failed" &&
+                                     !UpdateInstaller.IsProcessRunning(parent, parentStart);
+        if (args.Contains("--relaunch") &&
+            (result.Status is ("applied" or "rolled-back" or "recovered") || unchangedAfterFailure) &&
             UpdateInstaller.CanRelaunch(installDir))
         {
             string launcher = Path.Combine(installDir, "HwpSaveHook.exe");

@@ -381,10 +381,19 @@ public static class WindowsIntegration
         if (!IsFileAssociationOptedIn(settingsDirectory)) return false;
         if (GetFileAssociationStatus(launcherExePath) == IntegrationStatus.PointsElsewhere) return false;
         return FindHangulProgIds().Any(progId =>
-        {
-            string? command = ReadUserKeyDefault($@"{DefaultClassesPrefix}\{progId}\shell\open\command");
-            return command is null || ClassifyWrapperCommand(command, launcherExePath) == IntegrationStatus.Disabled;
-        });
+            CommandNeedsRepair(ReadUserKeyDefault($@"{DefaultClassesPrefix}\{progId}\shell\open\command"), launcherExePath));
+    }
+
+    /// <summary>
+    /// 감싸지지 않았거나, 이 런처로 감쌌지만 이전 버전이 만든 따옴표 없는 %1을 그대로 가진 명령이면 true.
+    /// 다른 위치의 런처를 가리키는 명령은 사용자가 고를 일이므로 건드리지 않는다.
+    /// </summary>
+    internal static bool CommandNeedsRepair(string? command, string launcherExePath)
+    {
+        if (command is null) return true;
+        IntegrationStatus status = ClassifyWrapperCommand(command, launcherExePath);
+        return status == IntegrationStatus.Disabled ||
+               (status == IntegrationStatus.Enabled && !string.Equals(QuoteDocumentPlaceholders(command), command, StringComparison.Ordinal));
     }
 
     /// <summary>연동을 켜 둔 사용자에게서 풀린 연결을 다시 감싼다. 바꾼 것이 있으면 true.</summary>

@@ -1524,6 +1524,29 @@ using (Process worker = StartSelf("--self-sleep"))
         !runningMessage.Any(c => c is >= 'A' and <= 'z') && runningMessage.Contains("한글") && busyMessage.Contains("진행 중"));
 }
 
+{
+    string ownLauncher = @"C:\Tools\HwpSaveHook\HwpSaveHook.exe";
+    Check("association repair: unwrapped or missing commands need repair",
+        WindowsIntegration.CommandNeedsRepair(null, ownLauncher) &&
+        WindowsIntegration.CommandNeedsRepair(@"""C:\Hnc\Hwp.exe"" ""%1""", ownLauncher));
+    Check("association repair: an older wrapper with unquoted %1 is rewritten",
+        WindowsIntegration.CommandNeedsRepair($"\"{ownLauncher}\" --open %1 /n", ownLauncher));
+    Check("association repair: a current wrapper and another launcher's wrapper are left alone",
+        !WindowsIntegration.CommandNeedsRepair($"\"{ownLauncher}\" --open \"%1\" /n", ownLauncher) &&
+        !WindowsIntegration.CommandNeedsRepair(@"""D:\Other\HwpSaveHook.exe"" --open %1", ownLauncher));
+    Check("association repair: a rebuilt wrapper no longer needs repair",
+        !WindowsIntegration.CommandNeedsRepair(
+            WindowsIntegration.BuildWrapperCommand(ownLauncher, @"""C:\Hnc\Hwp.exe"" %1 /n"), ownLauncher));
+
+    using Process self = Process.GetCurrentProcess();
+    long selfStart = self.StartTime.ToUniversalTime().Ticks;
+    using Process finished = StartSelf("--help");
+    finished.WaitForExit(10_000);
+    Check("update relaunch: a live parent is detected and a reused PID is not",
+        UpdateInstaller.IsProcessRunning(self.Id, selfStart) && !UpdateInstaller.IsProcessRunning(self.Id, selfStart + 1));
+    Check("update relaunch: an exited parent is not running", !UpdateInstaller.IsProcessRunning(finished.Id, 0));
+}
+
 static bool Try(Action action)
 {
     try { action(); return true; }

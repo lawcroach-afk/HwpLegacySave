@@ -457,6 +457,19 @@ public static class UpdateInstaller
         return process.ExitCode == 0;
     }
 
+    /// <summary>PID와 시작 시각(UTC ticks)이 같은 프로세스가 아직 실행 중인지. 확인할 수 없으면 실행 중으로 본다.</summary>
+    public static bool IsProcessRunning(int processId, long startTicks)
+    {
+        try
+        {
+            using Process process = Process.GetProcessById(processId);
+            return !process.HasExited && process.StartTime.ToUniversalTime().Ticks == startTicks;
+        }
+        catch (ArgumentException) { return false; }
+        catch (InvalidOperationException) { return false; }
+        catch (Win32Exception) { return true; }
+    }
+
     private static void WaitForParent(int processId, long startTicks, TimeSpan timeout)
     {
         Process parent;
