@@ -310,13 +310,27 @@ public static class UpdateInstaller
         return manifest;
     }
 
-    private static UpdateManifest ReadSignedManifest(string work, string publicKey, Version currentVersion)
+    private static UpdateManifest ReadSignedManifest(string work, string publicKey, Version currentVersion) =>
+        UpdateManifestVerifier.Verify(ReadManifestJson(Path.Combine(work, "manifest.json")), publicKey, currentVersion);
+
+    public static void VerifyRelease(string manifestPath, string archivePath, Version expectedVersion) =>
+        VerifyRelease(manifestPath, archivePath, expectedVersion, PublicKeyBase64);
+
+    internal static void VerifyRelease(string manifestPath, string archivePath, Version expectedVersion, string publicKey)
     {
-        using FileStream signed = File.OpenRead(Path.Combine(work, "manifest.json"));
+        UpdateManifest manifest = UpdateManifestVerifier.VerifySigned(ReadManifestJson(manifestPath), publicKey);
+        if (UpdateManifestVerifier.Normalize(manifest.Version) != UpdateManifestVerifier.Normalize(expectedVersion))
+            throw new InvalidDataException("서명된 매니페스트와 게시 대상 버전이 일치하지 않습니다.");
+        VerifyArtifact(archivePath, manifest.Sha256, manifest.Size);
+    }
+
+    private static string ReadManifestJson(string path)
+    {
+        using FileStream signed = File.OpenRead(path);
         if (signed.Length > UpdateManifestVerifier.MaxManifestBytes)
             throw new InvalidDataException("업데이트 서명 파일이 너무 큽니다.");
         using var reader = new StreamReader(signed, Encoding.UTF8);
-        return UpdateManifestVerifier.Verify(reader.ReadToEnd(), publicKey, currentVersion);
+        return reader.ReadToEnd();
     }
 
     private static FileStream OpenVerifiedArchive(string work, UpdateManifest manifest)
@@ -401,15 +415,8 @@ public static class UpdateInstaller
             using var lease = OpenStageLease(work);
             WaitForParent(parent, start, TimeSpan.FromSeconds(60));
             using var installLock = UpdateTransaction.Acquire(directory);
-            if (!UpdateTransaction.HasPendingRecovery(directory))
-                return new UpdateResult("recovered", null, null);
-            if (!SameFileContents(helper, Path.Combine(directory, RequiredFiles[0])))
-                throw new InvalidDataException("복구를 시작한 런처와 설치된 런처가 일치하지 않습니다.");
-            var result = SaveHookLauncher.StartSingleInstance(SaveHookLauncher.IsHangulRunningInSession, () =>
-            {
-                UpdateTransaction.Recover(directory);
-                return new UpdateResult("rolled-back", null, "중단된 업데이트에서 이전 설치를 복구했습니다.");
-            });
+            var result = RecoverPendingUpdate(directory, helper, SaveHookLauncher.IsHangulRunningInSession);
+            if (result.Status == "recovered") return result;
             WriteResult(directory, result);
             return result;
         }
@@ -424,6 +431,20 @@ public static class UpdateInstaller
             return new UpdateResult("recovery-required", null,
                 $"{error.Message}\n복구 작업 폴더 {UpdateTransaction.WorkPath(directory)}");
         }
+    }
+
+    // Caller keeps the installation locked across the identity check and rollback.
+    internal static UpdateResult RecoverPendingUpdate(string directory, string helper, Func<bool> isHangulRunning)
+    {
+        if (!UpdateTransaction.HasPendingRecovery(directory))
+            return new UpdateResult("recovered", null, null);
+        if (!UpdateTransaction.MatchesRecoveryLauncher(directory, helper))
+            throw new InvalidDataException("복구를 시작한 런처와 설치된 런처가 일치하지 않습니다.");
+        return SaveHookLauncher.StartSingleInstance(isHangulRunning, () =>
+        {
+            UpdateTransaction.Recover(directory);
+            return new UpdateResult("rolled-back", null, "중단된 업데이트에서 이전 설치를 복구했습니다.");
+        });
     }
 
     public static bool CheckRuntimeFiles(string directory)
@@ -573,6 +594,18 @@ public static class UpdateInstaller
 #if NETFRAMEWORK
         ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
 #endif
+        TimeSpan timeout = destination is null ? TimeSpan.FromSeconds(30) : TimeSpan.FromMinutes(2);
+        return WithDownloadDeadline(timeout, null, cancellationToken, token =>
+            RetryDownload(() => DownloadAttempt(uri, limit, destination, token), token));
+    }
+
+    private static byte[] DownloadAttempt(Uri uri, long limit, Stream? destination, CancellationToken token)
+    {
+        if (destination is not null)
+        {
+            destination.SetLength(0);
+            destination.Position = 0;
+        }
 #pragma warning disable SYSLIB0014 // .NET Framework 4.8 GUI와 같은 API를 쓴다.
         var request = (HttpWebRequest)WebRequest.Create(uri);
 #pragma warning restore SYSLIB0014
@@ -582,39 +615,61 @@ public static class UpdateInstaller
         request.AllowAutoRedirect = true;
         request.MaximumAutomaticRedirections = 5;
         request.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
-        TimeSpan timeout = destination is null ? TimeSpan.FromSeconds(30) : TimeSpan.FromMinutes(2);
-        return WithDownloadDeadline(timeout, request.Abort, cancellationToken, token =>
+        using CancellationTokenRegistration registration = token.Register(request.Abort);
+        using var response = (HttpWebResponse)request.GetResponse();
+        if (response.ResponseUri.Scheme != Uri.UriSchemeHttps)
+            throw new InvalidOperationException("업데이트 주소가 HTTPS가 아닌 곳으로 이동했습니다.");
+        using Stream body = response.GetResponseStream() ?? throw new IOException("응답 본문이 없습니다.");
+        using var memory = destination is null ? new MemoryStream() : null;
+        Stream sink = destination ?? memory!;
+        var buffer = new byte[81920];
+        long total = 0;
+        int read;
+        while ((read = ReadResponseChunk(body, buffer)) > 0)
         {
-            using var response = (HttpWebResponse)request.GetResponse();
-            if (response.ResponseUri.Scheme != Uri.UriSchemeHttps)
-            {
-                throw new InvalidOperationException("업데이트 주소가 HTTPS가 아닌 곳으로 이동했습니다.");
-            }
-            using Stream body = response.GetResponseStream() ?? throw new IOException("응답 본문이 없습니다.");
-            using var memory = destination is null ? new MemoryStream() : null;
-            Stream sink = destination ?? memory!;
-            var buffer = new byte[81920];
-            long total = 0;
-            int read;
-            while ((read = body.Read(buffer, 0, buffer.Length)) > 0)
-            {
-                token.ThrowIfCancellationRequested();
-                total += read;
-                if (total > limit) throw new InvalidDataException("받은 데이터가 허용 크기를 넘었습니다.");
-                sink.Write(buffer, 0, read);
-            }
             token.ThrowIfCancellationRequested();
-            sink.Flush();
-            return memory?.ToArray() ?? [];
-        });
+            total += read;
+            if (total > limit) throw new InvalidDataException("받은 데이터가 허용 크기를 넘었습니다.");
+            sink.Write(buffer, 0, read);
+        }
+        token.ThrowIfCancellationRequested();
+        sink.Flush();
+        return memory?.ToArray() ?? [];
     }
 
-    internal static T WithDownloadDeadline<T>(TimeSpan timeout, Action abort, CancellationToken cancellationToken,
+    private static int ReadResponseChunk(Stream body, byte[] buffer)
+    {
+        try { return body.Read(buffer, 0, buffer.Length); }
+        catch (IOException error)
+        {
+            throw new WebException(error.Message, error, WebExceptionStatus.ReceiveFailure, null);
+        }
+    }
+
+    internal static T RetryDownload<T>(Func<T> attempt, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        try { return attempt(); }
+        catch (WebException error) when (IsTransientDownloadError(error))
+        {
+            error.Response?.Dispose();
+            if (token.WaitHandle.WaitOne(TimeSpan.FromMilliseconds(400))) token.ThrowIfCancellationRequested();
+            return attempt();
+        }
+    }
+
+    private static bool IsTransientDownloadError(WebException error) =>
+        error.Status is WebExceptionStatus.Timeout or WebExceptionStatus.ConnectFailure or WebExceptionStatus.ConnectionClosed or
+            WebExceptionStatus.ReceiveFailure or WebExceptionStatus.SendFailure or WebExceptionStatus.KeepAliveFailure or
+            WebExceptionStatus.NameResolutionFailure ||
+        error.Response is HttpWebResponse response && (int)response.StatusCode is 408 or 500 or 502 or 503 or 504;
+
+    internal static T WithDownloadDeadline<T>(TimeSpan timeout, Action? abort, CancellationToken cancellationToken,
         Func<CancellationToken, T> transfer)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(timeout);
-        using CancellationTokenRegistration registration = deadline.Token.Register(abort);
+        using CancellationTokenRegistration registration = abort is null ? default : deadline.Token.Register(abort);
         try
         {
             deadline.Token.ThrowIfCancellationRequested();
@@ -623,11 +678,13 @@ public static class UpdateInstaller
         catch (Exception error) when (deadline.IsCancellationRequested &&
                                       error is WebException or IOException or OperationCanceledException)
         {
+            if (error is WebException webError) webError.Response?.Dispose();
             cancellationToken.ThrowIfCancellationRequested();
             throw new IOException("업데이트 다운로드의 전체 제한 시간을 초과했습니다.", error);
         }
         catch (WebException error)
         {
+            error.Response?.Dispose();
             throw new IOException($"업데이트 서버에 연결하지 못했습니다. {error.Message}", error);
         }
     }

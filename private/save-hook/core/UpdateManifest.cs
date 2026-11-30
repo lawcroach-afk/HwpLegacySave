@@ -41,6 +41,14 @@ public static class UpdateManifestVerifier
 
     public static UpdateManifest Verify(string json, string publicKeyBase64, Version currentVersion, DateTimeOffset? now = null)
     {
+        UpdateManifest manifest = VerifySigned(json, publicKeyBase64, now);
+        if (Normalize(manifest.Version) <= Normalize(currentVersion))
+            throw new NoUpdateAvailableException("현재 버전이 최신입니다.");
+        return manifest;
+    }
+
+    internal static UpdateManifest VerifySigned(string json, string publicKeyBase64, DateTimeOffset? now = null)
+    {
         if (Encoding.UTF8.GetByteCount(json) > MaxManifestBytes) throw new FormatException("매니페스트가 너무 큽니다.");
         Dictionary<string, string> fields = FlatJson.Parse(json);
         string Field(string name) => fields.TryGetValue(name, out string? value) && !string.IsNullOrWhiteSpace(value)
@@ -71,24 +79,23 @@ public static class UpdateManifestVerifier
         {
             throw new FormatException("매니페스트 버전 형식이 잘못됐습니다.");
         }
-        if (!Uri.TryCreate(artifactUrl, UriKind.Absolute, out Uri? uri) || uri.Scheme != Uri.UriSchemeHttps)
-        {
-            throw new FormatException("업데이트 파일 주소는 HTTPS여야 합니다.");
-        }
+        ValidateArtifact(artifactUrl, size);
         if (sha256.Length != 64 || !sha256.All(Uri.IsHexDigit)) throw new FormatException("매니페스트 해시가 잘못됐습니다.");
-        if (size <= 0 || size > MaxArtifactBytes) throw new FormatException("업데이트 파일 크기가 허용 범위를 벗어났습니다.");
         if (!DateTimeOffset.TryParse(expiresText, CultureInfo.InvariantCulture,
                 DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out DateTimeOffset expiresAt))
         {
             throw new FormatException("매니페스트 만료 시각이 잘못됐습니다.");
         }
         if (expiresAt <= (now ?? DateTimeOffset.UtcNow)) throw new ManifestExpiredException("매니페스트가 만료됐습니다.");
-        if (Normalize(version) <= Normalize(currentVersion))
-        {
-            throw new NoUpdateAvailableException("현재 버전이 최신입니다.");
-        }
-
         return new UpdateManifest(version, artifactUrl, sha256, size, expiresAt) { SignedJson = json };
+    }
+
+    public static void ValidateArtifact(string url, long size)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) || uri.Scheme != Uri.UriSchemeHttps)
+            throw new FormatException("업데이트 파일 주소는 HTTPS여야 합니다.");
+        if (size <= 0 || size > MaxArtifactBytes)
+            throw new FormatException("업데이트 파일 크기가 허용 범위를 벗어났습니다.");
     }
 
     /// <summary>1.2와 1.2.0.0을 같게 비교하도록 빠진 자리를 0으로 채운다.</summary>

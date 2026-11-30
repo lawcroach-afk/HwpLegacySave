@@ -214,14 +214,15 @@ public static class RejitLog
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (process.HasExited) return RejitStatus.ProcessExited;
             RejitStatus status = await Task.Run(() =>
             {
                 try { return ReadStatus(ReadLines(log), processId, targetToken); }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return RejitStatus.NotObserved; }
             }, cancellationToken).ConfigureAwait(false);
 
-            if (status is RejitStatus.Applied or RejitStatus.Failed) return status;
             if (process.HasExited) return RejitStatus.ProcessExited;
+            if (status is RejitStatus.Applied or RejitStatus.Failed) return status;
             if (!waitForCompilation && status == RejitStatus.RequestAccepted) return status;
             if (timeout is TimeSpan limit && elapsed.Elapsed >= limit) return status;
             await Task.Delay(waitForCompilation ? 500 : 150, cancellationToken).ConfigureAwait(false);

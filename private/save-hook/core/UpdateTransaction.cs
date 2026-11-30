@@ -15,6 +15,8 @@ internal static class UpdateTransaction
     private const string OwnerName = "HwpSaveHook.update";
     private const string JournalName = "journal";
     private const string CommitName = "committed";
+    private const string RollbackName = "restored";
+    private const string IncomingLauncherHashName = "incoming-launcher.sha256";
     private const string RetiredPrefix = WorkName + "-retired-";
 
     internal static FileStream Acquire(string directory) =>
@@ -36,8 +38,11 @@ internal static class UpdateTransaction
     internal static bool HasPendingRecovery(string directory)
     {
         string work = Path.Combine(directory, WorkName);
-        return File.Exists(Path.Combine(work, JournalName)) && !File.Exists(Path.Combine(work, CommitName));
+        return File.Exists(Path.Combine(work, JournalName)) && !HasFinished(work);
     }
+
+    private static bool HasFinished(string work) =>
+        File.Exists(Path.Combine(work, CommitName)) || File.Exists(Path.Combine(work, RollbackName));
 
     internal static T UseRuntimeFiles<T>(string directory, Func<T> action)
     {
@@ -82,6 +87,13 @@ internal static class UpdateTransaction
                     CopyDurable(destination, Path.Combine(work, "backup", relative));
             }
 
+            string launcher = Path.Combine(incoming, UpdateInstaller.RequiredFiles[0]);
+            if (File.Exists(launcher))
+            {
+                string hash = SaveHookLauncher.TryHashFile(launcher) ??
+                    throw new IOException("업데이트 런처 파일을 읽을 수 없습니다.");
+                WriteDurable(Path.Combine(work, IncomingLauncherHashName), hash);
+            }
             WriteDurable(Path.Combine(work, JournalName + ".tmp"), string.Join("\n", entries));
             Move(Path.Combine(work, JournalName + ".tmp"), Path.Combine(work, JournalName), replace: false);
             foreach (string relative in entries)
@@ -133,10 +145,11 @@ internal static class UpdateTransaction
         }
 
         string journal = Path.Combine(work, JournalName);
-        bool rollback = File.Exists(journal) && !File.Exists(Path.Combine(work, CommitName));
+        bool rollback = File.Exists(journal) && !HasFinished(work);
         if (rollback)
         {
-            foreach (string relative in File.ReadAllLines(journal).Reverse())
+            foreach (string relative in File.ReadAllLines(journal).Reverse()
+                         .OrderBy(file => string.Equals(file, UpdateInstaller.RequiredFiles[0], StringComparison.OrdinalIgnoreCase)))
             {
                 string destination = Resolve(target, relative);
                 if (File.Exists(Path.Combine(work, "incoming", relative))) continue;
@@ -153,9 +166,17 @@ internal static class UpdateTransaction
                     File.Delete(destination);
                 }
             }
+            string marker = Path.Combine(work, RollbackName);
+            string temporary = marker + ".tmp";
+            File.Delete(temporary);
+            WriteDurable(temporary, "1");
+            Move(temporary, marker, replace: false);
+            try { Retire(work); }
+            catch (Exception error) when (IsFileFailure(error)) { }
+            return true;
         }
         Retire(work);
-        return rollback;
+        return false;
     }
 
     private static string Resolve(string target, string relative)
@@ -214,10 +235,10 @@ internal static class UpdateTransaction
         try
         {
             string[] retired = Directory.GetDirectories(directory, RetiredPrefix + "*", SearchOption.TopDirectoryOnly);
-            if (retired.Length == 0 && !File.Exists(Path.Combine(work, CommitName))) return;
+            if (retired.Length == 0 && !HasFinished(work)) return;
             // 시작을 늦추지 않도록 잠금은 잠깐만 기다린다. 업데이트가 진행 중이면 다음 기회에 정리한다.
             using FileStream installLock = OpenExclusive(Path.Combine(directory, WorkName + ".lock"), TimeSpan.FromMilliseconds(300));
-            if (File.Exists(Path.Combine(work, CommitName))) Recover(directory);
+            if (HasFinished(work)) Recover(directory);
             foreach (string folder in retired)
             {
                 string suffix = Path.GetFileName(folder).Substring(RetiredPrefix.Length);
@@ -234,6 +255,22 @@ internal static class UpdateTransaction
     }
 
     internal static string WorkPath(string directory) => Path.Combine(directory, WorkName);
+
+    // Called under the install lock. The journal can still be pending after its EXE was restored.
+    internal static bool MatchesRecoveryLauncher(string directory, string helper)
+    {
+        string name = UpdateInstaller.RequiredFiles[0];
+        string? helperHash = SaveHookLauncher.TryHashFile(helper);
+        string? installedHash = SaveHookLauncher.TryHashFile(Path.Combine(directory, name));
+        if (helperHash is null || installedHash is null) return false;
+        if (helperHash == installedHash) return true;
+
+        string work = WorkPath(directory);
+        RejectReparsePoint(work);
+        string recorded = Resolve(work, IncomingLauncherHashName);
+        return File.Exists(recorded) && helperHash == File.ReadAllText(recorded) &&
+            installedHash == SaveHookLauncher.TryHashFile(Resolve(work, Path.Combine("backup", name)));
+    }
 
     internal static void CopyPayload(string source, string destination)
     {

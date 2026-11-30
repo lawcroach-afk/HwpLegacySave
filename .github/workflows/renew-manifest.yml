@@ -68,8 +68,12 @@ jobs:
           dotnet build private/save-hook/launcher/HwpSaveHook.Launcher.csproj -c Release -r win-x64
           if ($LASTEXITCODE -ne 0) { throw "CLI build failed ($LASTEXITCODE)" }
           $cli = 'private/save-hook/launcher/bin/Release/net10.0-windows/win-x64/hwp-save-hook.dll'
-          dotnet $cli update-sign --version $manifest.version --artifact $zip --url $manifest.artifact_url --out updates/latest.json
+          $candidate = Join-Path $env:RUNNER_TEMP latest.json
+          dotnet $cli update-sign --version $manifest.version --artifact $zip --url $manifest.artifact_url --out $candidate
           if ($LASTEXITCODE -ne 0) { throw "Manifest signing failed ($LASTEXITCODE)" }
+          dotnet $cli update-verify --version $manifest.version --artifact $zip --manifest $candidate
+          if ($LASTEXITCODE -ne 0) { throw "Manifest verification failed ($LASTEXITCODE)" }
+          Copy-Item -LiteralPath $candidate -Destination updates/latest.json -Force
 
       - name: Publish renewed manifest on main
         if: steps.check.outputs.renew == 'true'

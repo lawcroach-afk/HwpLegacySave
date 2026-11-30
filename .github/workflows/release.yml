@@ -59,6 +59,8 @@ jobs:
           $cli = 'private/save-hook/launcher/bin/Release/net10.0-windows/win-x64/hwp-save-hook.dll'
           dotnet $cli update-sign --version $env:VERSION --artifact $zip --url $url --out "$env:RUNNER_TEMP/latest.json"
           if ($LASTEXITCODE -ne 0) { throw "Manifest signing failed ($LASTEXITCODE)" }
+          dotnet $cli update-verify --version $env:VERSION --artifact $zip --manifest "$env:RUNNER_TEMP/latest.json"
+          if ($LASTEXITCODE -ne 0) { throw "Manifest verification failed ($LASTEXITCODE)" }
           "ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Create GitHub Release
@@ -76,6 +78,13 @@ jobs:
           git merge-base --is-ancestor $env:GITHUB_SHA origin/main
           if ($LASTEXITCODE -ne 0) { throw "Release tag commit must be contained in main before publishing latest manifest" }
           git checkout -B main origin/main
+          if (Test-Path -LiteralPath updates/latest.json) {
+            $published = Get-Content updates/latest.json -Raw | ConvertFrom-Json
+            $candidate = Get-Content "$env:RUNNER_TEMP/latest.json" -Raw | ConvertFrom-Json
+            if ([version]$candidate.version -lt [version]$published.version) {
+              throw "Cannot replace update manifest $($published.version) with $($candidate.version)."
+            }
+          }
           New-Item -ItemType Directory -Force updates | Out-Null
           Copy-Item -LiteralPath "$env:RUNNER_TEMP/latest.json" -Destination updates/latest.json -Force
           git config user.name "github-actions[bot]"

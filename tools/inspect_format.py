@@ -23,7 +23,8 @@ def inspect(path: Path) -> dict:
                 with ole.openstream('FileHeader') as stream:
                     header = stream.read(256)
                 if (len(header) == 256 and header[:32].rstrip(b'\x00') == b'HWP Document File'
-                        and header[35] == 5 and ole.exists('DocInfo')):
+                        and header[35] == 5 and ole.get_type('DocInfo') == olefile.STGTY_STREAM
+                        and ole.get_size('DocInfo') > 0):
                     result.update(format='hwp5_candidate', structuralCheck=True,
                                   note='CFB, FileHeader, version and DocInfo checked; content not validated')
         return result

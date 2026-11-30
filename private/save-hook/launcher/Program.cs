@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Reflection;
 using System.Threading;
+using System.Threading.Tasks;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -51,7 +52,8 @@ internal static class LauncherCli
         "       hwp-save-hook list\n" +
         "       hwp-save-hook export-hwp INPUT.hwpx OUTPUT.hwp\n" +
         "       hwp-save-hook update-keygen --private-key-out FILE\n" +
-        "       hwp-save-hook update-sign --version V --artifact ZIP --url URL --out FILE [--private-key-env NAME] [--expires-in-days N]";
+        "       hwp-save-hook update-sign --version V --artifact ZIP --url URL --out FILE [--private-key-env NAME] [--expires-in-days N]\n" +
+        "       hwp-save-hook update-verify --version V --artifact ZIP --manifest FILE";
 
     public static int Run(string[] args)
     {
@@ -62,7 +64,7 @@ internal static class LauncherCli
         }
 
         string command = args[0];
-        if (command is "update-keygen" or "update-sign") return UpdateCommands.Run(command, args[1..]);
+        if (command is "update-keygen" or "update-sign" or "update-verify") return UpdateCommands.Run(command, args[1..]);
         if (command == "list") return ListInstallations();
         if (command == "export-hwp") return ExportHwp(args);
         if (command is not ("plan" or "launch" or "inspect"))
@@ -168,7 +170,7 @@ internal static class LauncherCli
             ["hooked"] = plan.Hooked,
             ["reason"] = plan.Reason,
             ["profiler"] = plan.ProfilerPath,
-            ["profilerExists"] = plan.ProfilerPath != null && File.Exists(plan.ProfilerPath),
+            ["profilerExists"] = plan.ProfilerPath is not null,
             ["clsid"] = plan.Clsid,
             ["expectedSha256"] = plan.ExpectedSha256,
             ["actualSha256"] = plan.ActualSha256,
@@ -210,7 +212,7 @@ internal static class LauncherCli
                 };
                 if (state is RejitStatus.Failed or RejitStatus.ProcessExited or RejitStatus.NotObserved)
                 {
-                    output["status"] = "profiling-unconfirmed";
+                    output["status"] = state == RejitStatus.ProcessExited ? "process-exited" : "profiling-unconfirmed";
                     WriteJson(output);
                     return 5;
                 }
@@ -263,6 +265,7 @@ internal static class LauncherCli
         try
         {
             using var cancellation = new CancellationTokenSource();
+            _ = Task.Run(HwpxExport.CleanupAbandonedExports);
             ConsoleCancelEventHandler cancel = (_, e) =>
             {
                 e.Cancel = true;
@@ -302,55 +305,10 @@ internal static class LauncherCli
     {
         try
         {
-            string? configuredPath = SaveHookSettings.ReadSelectedPathRaw();
-            var (all, preferred, configured) = HwpInstallations.InspectWithTimeoutAsync(token =>
-            {
-                var paths = HwpInstallations.FindAll(token);
-                string? automatic = HwpInstallations.ChoosePreferred(paths, token);
-                string? manual = configuredPath is null ? null : HwpInstallations.TryValidateSavedPath(configuredPath, token);
-                if (manual is not null && !paths.Contains(manual, StringComparer.OrdinalIgnoreCase))
-                    paths = paths.Concat(new[] { manual }).ToArray();
-                return (paths, automatic, manual);
-            }, TimeSpan.FromSeconds(20)).GetAwaiter().GetResult();
-            var items = new JsonArray();
-            foreach (string path in all)
-            {
-                string? hash = SaveHookLauncher.TryHashFile(path);
-                KnownHwpBuild? known = HwpBuildCatalog.Find(hash);
-                HwpBuildInfo build = HwpBuildInspector.Inspect(path);
-                items.Add(new JsonObject
-                {
-                    ["hwp"] = path,
-                    ["selected"] = string.Equals(path, preferred, StringComparison.OrdinalIgnoreCase),
-                    ["manuallySelected"] = string.Equals(path, configured, StringComparison.OrdinalIgnoreCase),
-                    ["product"] = known?.Product ?? build.ProductName,
-                    ["fileVersion"] = build.FileVersion,
-                    ["verified"] = known is not null,
-                    ["kind"] = build.Kind.ToString().ToLowerInvariant(),
-                    ["compatible"] = build.HasCompatibleTarget,
-                    ["reason"] = known is not null ? "build-hash-match" :
-                        SaveHookLauncher.EvaluateStructure(build, hash, allowCompatible: false).Reason,
-                    ["error"] = build.Error,
-                });
-            }
-            var automation = new JsonObject();
-            foreach (var (view, path) in HwpInstallations.GetAutomationServers())
-            {
-                automation[view.ToString()] = new JsonObject
-                {
-                    ["hwp"] = path,
-                    ["exists"] = File.Exists(path),
-                };
-            }
-            WriteJson(new JsonObject
-            {
-                ["count"] = all.Count,
-                ["configuredPath"] = configuredPath,
-                ["configuredPathUsable"] = configuredPath is null ? null : JsonValue.Create(configured is not null),
-                ["installations"] = items,
-                ["automation"] = automation,
-            });
-            return all.Count == 0 ? 3 : 0;
+            var (output, count) = HwpInstallations.InspectWithTimeoutAsync(ReadInstallations, TimeSpan.FromSeconds(20))
+                .GetAwaiter().GetResult();
+            WriteJson(output);
+            return count == 0 ? 3 : 0;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException or TimeoutException
                                       or ArgumentException or NotSupportedException)
@@ -361,31 +319,99 @@ internal static class LauncherCli
         }
     }
 
+    private static (JsonObject Output, int Count) ReadInstallations(CancellationToken token)
+    {
+        string? configuredPath = SaveHookSettings.ReadSelectedPathRaw();
+        var all = HwpInstallations.FindAll(token);
+        string? preferred = HwpInstallations.ChoosePreferred(all, token);
+        string? configured = configuredPath is null ? null : HwpInstallations.TryValidateSavedPath(configuredPath, token);
+        if (configured is not null && !all.Contains(configured, StringComparer.OrdinalIgnoreCase))
+            all = all.Concat(new[] { configured }).ToArray();
+        var items = new JsonArray();
+        foreach (string path in all)
+        {
+            token.ThrowIfCancellationRequested();
+            string? hash = SaveHookLauncher.TryHashFile(path);
+            token.ThrowIfCancellationRequested();
+            KnownHwpBuild? known = HwpBuildCatalog.Find(hash);
+            HwpBuildInfo build = HwpBuildInspector.Inspect(path);
+            items.Add(new JsonObject
+            {
+                ["hwp"] = path,
+                ["selected"] = string.Equals(path, preferred, StringComparison.OrdinalIgnoreCase),
+                ["manuallySelected"] = string.Equals(path, configured, StringComparison.OrdinalIgnoreCase),
+                ["product"] = known?.Product ?? build.ProductName,
+                ["fileVersion"] = build.FileVersion,
+                ["verified"] = known is not null,
+                ["kind"] = build.Kind.ToString().ToLowerInvariant(),
+                ["compatible"] = build.HasCompatibleTarget,
+                ["reason"] = known is not null ? "build-hash-match" :
+                    SaveHookLauncher.EvaluateStructure(build, hash, allowCompatible: false).Reason,
+                ["error"] = build.Error,
+            });
+        }
+        var automation = new JsonObject();
+        foreach (var (view, path) in HwpInstallations.GetAutomationServers())
+        {
+            token.ThrowIfCancellationRequested();
+            automation[view.ToString()] = new JsonObject
+            {
+                ["hwp"] = path,
+                ["exists"] = File.Exists(path),
+            };
+        }
+        return (new JsonObject
+        {
+            ["count"] = all.Count,
+            ["configuredPath"] = configuredPath,
+            ["configuredPathUsable"] = configuredPath is null ? null : JsonValue.Create(configured is not null),
+            ["installations"] = items,
+            ["automation"] = automation,
+        }, all.Count);
+    }
+
     /// <summary>새 한글 빌드를 카탈로그에 추가할 때 필요한 값을 출력한다. 실행 파일은 읽기만 한다.</summary>
     private static int Inspect(string? hwp)
     {
-        string? path;
+        JsonObject? output;
         try
         {
-            path = HwpInstallations.InspectWithTimeoutAsync(token => HwpInstallations.FindPreferred(hwp, token))
+            output = HwpInstallations.InspectWithTimeoutAsync(token =>
+            {
+                string? path = HwpInstallations.FindPreferred(hwp, token);
+                return path is null ? null : InspectBuild(path, token);
+            })
                 .GetAwaiter().GetResult();
         }
+        catch (TimeoutException error)
+        {
+            WriteJson(new JsonObject { ["status"] = "inspection-failed", ["error"] = error.Message });
+            return 5;
+        }
         catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException
-                                      or NotSupportedException or SecurityException or TimeoutException)
+                                      or NotSupportedException or SecurityException)
         {
             Console.Error.WriteLine(error.Message);
             return 2;
         }
-        if (path is null)
+        if (output is null)
         {
             WriteJson(new JsonObject { ["status"] = "hwp-not-found", ["note"] = "No readable Hwp.exe found. Pass --hwp PATH." });
             return 3;
         }
 
+        WriteJson(output);
+        return 0;
+    }
+
+    private static JsonObject InspectBuild(string path, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
         string? hash = SaveHookLauncher.TryHashFile(path);
+        token.ThrowIfCancellationRequested();
         HwpBuildInfo build = HwpBuildInspector.Inspect(path);
         KnownHwpBuild? known = HwpBuildCatalog.Find(hash);
-        WriteJson(new JsonObject
+        return new JsonObject
         {
             ["hwp"] = path,
             ["sha256"] = hash,
@@ -396,14 +422,13 @@ internal static class LauncherCli
             ["runtime"] = build.RuntimeVersion,
             ["mvid"] = build.Mvid?.ToString(),
             ["targetMethod"] = $"{HwpBuildInspector.TargetTypeNamespace}.{HwpBuildInspector.TargetTypeName}::{HwpBuildInspector.TargetMethodName}",
-            ["targetToken"] = build.TargetToken is int token ? $"0x{token:X8}" : null,
+            ["targetToken"] = build.TargetToken is int targetToken ? $"0x{targetToken:X8}" : null,
             ["verified"] = known is not null,
             ["targetCalls"] = new JsonArray(build.TargetCalls.Select(call => (JsonNode?)JsonValue.Create(call)).ToArray()),
             ["targetSemanticsMatch"] = build.TargetSemanticsMatch,
             ["compatible"] = build.HasCompatibleTarget,
             ["error"] = build.Error,
-        });
-        return 0;
+        };
     }
 
     private static JsonObject ToJson(IReadOnlyDictionary<string, string> map)
@@ -440,10 +465,15 @@ internal static class UpdateCommands
 
         try
         {
-            return command == "update-keygen" ? KeyGen(options) : Sign(options);
+            return command switch
+            {
+                "update-keygen" => KeyGen(options),
+                "update-verify" => VerifyRelease(options),
+                _ => Sign(options)
+            };
         }
         catch (Exception error) when (error is ArgumentException or FormatException or IOException
-                                      or UnauthorizedAccessException or CryptographicException)
+                                      or UnauthorizedAccessException or CryptographicException or InvalidDataException or OverflowException)
         {
             Console.Error.WriteLine(error.Message);
             return 2;
@@ -453,10 +483,11 @@ internal static class UpdateCommands
     private static int KeyGen(Dictionary<string, string> options)
     {
         string output = Required(options, "--private-key-out");
-        if (File.Exists(output)) throw new IOException($"{output} already exists.");
         using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(output))!);
-        File.WriteAllText(output, Convert.ToBase64String(key.ExportPkcs8PrivateKey()));
+        using (var file = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        using (var writer = new StreamWriter(file))
+            writer.Write(Convert.ToBase64String(key.ExportPkcs8PrivateKey()));
         ECParameters parameters = key.ExportParameters(false);
         Console.WriteLine(Convert.ToBase64String([.. parameters.Q.X!, .. parameters.Q.Y!]));
         return 0;
@@ -464,25 +495,28 @@ internal static class UpdateCommands
 
     private static int Sign(Dictionary<string, string> options)
     {
-        string version = Required(options, "--version");
+        string version = Required(options, "--version").Trim();
         string artifact = Required(options, "--artifact");
-        string url = Required(options, "--url");
+        string url = Required(options, "--url").Trim();
         string output = Required(options, "--out");
         string keyVariable = options.TryGetValue("--private-key-env", out string? name) ? name : "HWPSAVEHOOK_UPDATE_PRIVATE_KEY";
         int days = options.TryGetValue("--expires-in-days", out string? daysText) ? int.Parse(daysText) : 365;
         if (!Version.TryParse(version, out _)) throw new FormatException($"Invalid version: {version}");
-        if (!url.StartsWith("https://", StringComparison.Ordinal)) throw new FormatException("--url must use HTTPS.");
         if (days <= 0) throw new FormatException("--expires-in-days must be positive.");
 
+        using var archive = File.OpenRead(artifact);
+        long size = archive.Length;
+        UpdateManifestVerifier.ValidateArtifact(url, size);
         string? keyText = Environment.GetEnvironmentVariable(keyVariable);
         if (string.IsNullOrWhiteSpace(keyText)) throw new ArgumentException($"Environment variable {keyVariable} is not set.");
         using ECDsa key = ECDsa.Create();
         key.ImportPkcs8PrivateKey(Convert.FromBase64String(keyText.Trim()), out _);
+        if (key.ExportParameters(false).Curve.Oid.Value != ECCurve.NamedCurves.nistP256.Oid.Value)
+            throw new CryptographicException("The update signing key must use ECDSA P-256.");
 
-        byte[] bytes = File.ReadAllBytes(artifact);
-        string sha256 = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+        string sha256 = Convert.ToHexString(SHA256.HashData(archive)).ToLowerInvariant();
         string expires = DateTimeOffset.UtcNow.AddDays(days).ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture);
-        byte[] payload = UpdateManifestVerifier.CanonicalPayload(version, url, sha256, bytes.LongLength, expires);
+        byte[] payload = UpdateManifestVerifier.CanonicalPayload(version, url, sha256, size, expires);
         string signature = Convert.ToBase64String(key.SignData(payload, HashAlgorithmName.SHA256));
 
         var manifest = new JsonObject
@@ -490,12 +524,25 @@ internal static class UpdateCommands
             ["version"] = version,
             ["artifact_url"] = url,
             ["sha256"] = sha256,
-            ["size"] = bytes.LongLength,
+            ["size"] = size,
             ["expires_at"] = expires,
             ["signature"] = signature,
         };
-        File.WriteAllText(output, manifest.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n");
-        Console.WriteLine($"Signed {output} ({bytes.LongLength} bytes, sha256 {sha256}).");
+        string json = manifest.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) + "\n";
+        if (System.Text.Encoding.UTF8.GetByteCount(json) > UpdateManifestVerifier.MaxManifestBytes)
+            throw new FormatException("The signed update manifest exceeds the client size limit.");
+        File.WriteAllText(output, json);
+        Console.WriteLine($"Signed {output} ({size} bytes, sha256 {sha256}).");
+        return 0;
+    }
+
+    private static int VerifyRelease(Dictionary<string, string> options)
+    {
+        string manifest = Required(options, "--manifest");
+        string archive = Required(options, "--artifact");
+        Version version = Version.Parse(Required(options, "--version").Trim());
+        UpdateInstaller.VerifyRelease(manifest, archive, version);
+        Console.WriteLine($"Verified release manifest for {version}.");
         return 0;
     }
 

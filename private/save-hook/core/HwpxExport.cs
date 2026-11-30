@@ -18,6 +18,9 @@ public sealed class HwpxExportCanceledException(string message, CancellationToke
 public static class HwpxExport
 {
     internal const string CleanupNotice = "내보내기용 한글의 종료 여부를 확인하지 못했습니다. 한글이 남아 있으면 열린 문서를 확인하고 직접 닫아 주세요.";
+    private const string LeaseName = "lease";
+    private const string DestinationName = "destination";
+    private static string WorkRoot => Path.Combine(SaveHookSettings.DefaultSettingsDirectory, "exports");
 
     public static Task<HwpxExportResult> ExportAsync(string sourcePath, string destinationPath, ProcessStartInfo worker,
         CancellationToken cancellationToken = default) =>
@@ -26,15 +29,22 @@ public static class HwpxExport
     // GUI와 CLI 모두 자신을 도우미로 실행한다. COM은 도우미의 STA에서만 사용한다.
     public static int RunWorker(string[] args)
     {
+        try { return RunWorkerCore(args); }
+        catch (Exception error) when (IsCleanupFailure(error)) { return 2; }
+    }
+
+    private static int RunWorkerCore(string[] args)
+    {
         if (args.Length != 3) return 2;
         string response = Path.GetFullPath(args[2]);
         string? directory = Path.GetDirectoryName(response);
         if (Path.GetFileName(response) != "response" || directory is null ||
-            !Path.GetFileName(directory).StartsWith("hwpsavehook-export-", StringComparison.Ordinal) ||
-            !string.Equals(Path.GetDirectoryName(directory), Path.GetTempPath().TrimEnd(Path.DirectorySeparatorChar),
-                StringComparison.OrdinalIgnoreCase))
+            !Guid.TryParseExact(Path.GetFileName(directory), "N", out _) ||
+            !string.Equals(Path.GetDirectoryName(directory), WorkRoot, StringComparison.OrdinalIgnoreCase) ||
+            IsReparsePoint(WorkRoot) || IsReparsePoint(directory) || IsReparsePoint(Path.Combine(directory, LeaseName)))
             return 2;
 
+        using var lease = OpenWorkLease(directory);
         // 부모가 강제 종료돼도 COM 호출이 이 도우미를 무기한 살려 두지 않는다.
         using var watchdog = new Timer(_ => Environment.Exit(1), null, TimeSpan.FromMinutes(2.1), Timeout.InfiniteTimeSpan);
         string? version = null;
@@ -110,10 +120,14 @@ public static class HwpxExport
         if (!Directory.Exists(directory))
             throw new DirectoryNotFoundException("내보낼 폴더를 찾을 수 없습니다.");
 
-        string work = Path.Combine(Path.GetTempPath(), $"hwpsavehook-export-{Guid.NewGuid():N}");
+        Guid job = Guid.NewGuid();
+        string work = Path.Combine(WorkRoot, job.ToString("N"));
         Directory.CreateDirectory(work);
         try
         {
+            using (File.Create(Path.Combine(work, LeaseName))) { }
+            using var lease = OpenWorkLease(work);
+            File.WriteAllText(Path.Combine(work, DestinationName), directory);
             string response = Path.Combine(work, "response");
 #if NETFRAMEWORK
             start.Arguments = "--export-worker " + UpdateInstaller.QuoteArgument(source) + " " + UpdateInstaller.QuoteArgument(response);
@@ -138,16 +152,81 @@ public static class HwpxExport
             if (status == "busy") throw new HangulAlreadyRunningException(message);
             if (status != "ok") throw new InvalidOperationException(message);
             using var payload = File.OpenRead(Path.Combine(work, "document"));
-            PublishHwp(payload, destination, cancellationToken);
+            PublishHwp(payload, destination, cancellationToken, job);
             return new HwpxExportResult(string.IsNullOrWhiteSpace(version) ? null : version,
                 string.IsNullOrEmpty(message) ? null : message);
         }
         finally
         {
-            try { Directory.Delete(work, recursive: true); }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+            try { CleanupWork(work, job); }
+            catch (Exception error) when (IsCleanupFailure(error)) { }
         }
     }
+
+    private static FileStream OpenWorkLease(string work) =>
+        new FileStream(Path.Combine(work, LeaseName), FileMode.Open, FileAccess.Read, FileShare.Read);
+
+    private static string TemporaryOutput(string directory, Guid job) =>
+        Path.Combine(directory, $".hwp-export-{job:N}.tmp");
+
+    public static void CleanupAbandonedExports() => CleanupAbandonedExports(WorkRoot, DateTime.UtcNow);
+
+    internal static void CleanupAbandonedExports(string root, DateTime utcNow)
+    {
+        try
+        {
+            if (!Directory.Exists(root) || IsReparsePoint(root)) return;
+            foreach (string work in Directory.EnumerateDirectories(root))
+            {
+                if (!Guid.TryParseExact(Path.GetFileName(work), "N", out Guid job)) continue;
+                try
+                {
+                    if (IsReparsePoint(work) || Directory.GetCreationTimeUtc(work) > utcNow.AddDays(-1)) continue;
+                    CleanupWork(work, job);
+                }
+                catch (Exception error) when (IsCleanupFailure(error)) { }
+            }
+        }
+        catch (Exception error) when (IsCleanupFailure(error)) { }
+    }
+
+    private static void CleanupWork(string work, Guid job)
+    {
+        if (IsReparsePoint(work)) return;
+        string leasePath = Path.Combine(work, LeaseName);
+        if (File.Exists(leasePath))
+        {
+            if (IsReparsePoint(leasePath)) return;
+            using var lease = new FileStream(leasePath, FileMode.Open, FileAccess.Read, FileShare.Delete);
+            string marker = Path.Combine(work, DestinationName);
+            if (File.Exists(marker) && !IsReparsePoint(marker))
+            {
+                string directory = File.ReadAllText(marker);
+                if (IsCanonicalDirectory(directory))
+                    DeleteTemporaryOutput(TemporaryOutput(directory, job));
+            }
+            File.Delete(Path.Combine(work, "document"));
+            File.Delete(Path.Combine(work, "response"));
+            File.Delete(marker);
+            File.Delete(leasePath);
+        }
+        // The parent can stop after creating the directory, before opening its lease.
+        Directory.Delete(work);
+    }
+
+    private static bool IsCanonicalDirectory(string path) =>
+        !string.IsNullOrEmpty(path) && string.Equals(Path.GetFullPath(path), path, StringComparison.OrdinalIgnoreCase);
+
+    private static void DeleteTemporaryOutput(string path)
+    {
+        try { if (!IsReparsePoint(path)) File.Delete(path); }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
+    }
+
+    private static bool IsReparsePoint(string path) => (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+
+    private static bool IsCleanupFailure(Exception error) =>
+        error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException;
 
     internal static void DecodeHwp(string encoded, Stream output)
     {
@@ -182,10 +261,11 @@ public static class HwpxExport
         }
     }
 
-    internal static void PublishHwp(Stream payload, string destination, CancellationToken cancellationToken = default)
+    internal static void PublishHwp(Stream payload, string destination, CancellationToken cancellationToken = default,
+        Guid? job = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        string temporary = Path.Combine(Path.GetDirectoryName(destination)!, $".hwp-export-{Guid.NewGuid():N}.tmp");
+        string temporary = TemporaryOutput(Path.GetDirectoryName(destination)!, job ?? Guid.NewGuid());
         var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         try
         {

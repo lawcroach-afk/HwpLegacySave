@@ -63,6 +63,7 @@ public partial class MainWindow : Window
     {
         string installDirectory = AppDomain.CurrentDomain.BaseDirectory;
         _ = Task.Run(() => UpdateInstaller.CleanupAfterStart(installDirectory));
+        _ = Task.Run(HwpxExport.CleanupAbandonedExports);
         await Scan();
         UpdateResult? previous = UpdateInstaller.ConsumeResult(installDirectory);
         if (previous is not null)
@@ -154,17 +155,31 @@ public partial class MainWindow : Window
         {
             ActivityStatus.Text = "설치된 한글을 탐색하는 중입니다.";
             string? stored = useAutomatic ? null : SaveHookSettings.ReadSelectedPathRaw();
-            LaunchPlan? manual = stored is null ? null : await HwpInstallations.InspectWithTimeoutAsync(token =>
+            LaunchPlan? manual = null;
+            try
             {
-                string? path = HwpInstallations.TryValidateSavedPath(stored, token);
-                return path is null ? null : CreatePlan(path);
-            });
+                if (stored is not null)
+                    manual = await HwpInstallations.InspectWithTimeoutAsync(token =>
+                    {
+                        string? path = HwpInstallations.TryValidateSavedPath(stored, token);
+                        return path is null ? null : CreatePlan(path);
+                    });
+            }
+            finally
+            {
+                if (stored is not null && manual is null)
+                {
+                    ShowPlan(null, manual: false);
+                    HwpPath.Text = stored;
+                }
+            }
             if (manual is not null) ShowPlan(manual, manual: true);
+            bool missingManual = stored is not null && manual is null;
 
             var (paths, plan) = await HwpInstallations.InspectWithTimeoutAsync(token =>
             {
                 var found = HwpInstallations.FindAll(token);
-                string? automatic = manual is null
+                string? automatic = stored is null
                     ? HwpInstallations.ChoosePreferred(found, token) : null;
                 return (found, manual ?? (automatic is null ? null : CreatePlan(automatic)));
             });
@@ -172,14 +187,14 @@ public partial class MainWindow : Window
             {
                 SaveHookSettings.WriteSelectedPath(null);
             }
-            ShowPaths(paths, plan?.HwpPath);
-            ShowPlan(plan, manual is not null);
-            if (stored is not null && manual is null)
+            ShowPaths(paths, plan?.HwpPath, showSingleCandidate: missingManual);
+            if (missingManual)
             {
                 ActivityStatus.Text = "저장한 경로를 찾지 못했습니다. 목록에서 다시 지정하거나 [자동 선택]을 누르세요.";
                 return;
             }
 
+            ShowPlan(plan, manual is not null);
             if (manual is null) SaveHookSettings.TryWriteDetectedPath(plan?.HwpPath);
             ActivityStatus.Text = plan is null
                 ? "한글 설치 폴더나 실행 파일을 직접 지정할 수 있습니다."
@@ -187,7 +202,7 @@ public partial class MainWindow : Window
         });
     }
 
-    private void ShowPaths(IEnumerable<string> paths, string? selectedPath)
+    private void ShowPaths(IEnumerable<string> paths, string? selectedPath, bool showSingleCandidate = false)
     {
         string[] choices = selectedPath is null
             ? paths.ToArray()
@@ -195,7 +210,7 @@ public partial class MainWindow : Window
         InstallationChoices.ItemsSource = choices;
         InstallationChoices.SelectedItem = choices.FirstOrDefault(path =>
             string.Equals(path, selectedPath, StringComparison.OrdinalIgnoreCase));
-        InstallationChoices.Visibility = choices.Length > 1 ? Visibility.Visible : Visibility.Collapsed;
+        InstallationChoices.Visibility = choices.Length > (showSingleCandidate ? 0 : 1) ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void ShowPlan(LaunchPlan? plan, bool manual)
@@ -694,7 +709,7 @@ public partial class MainWindow : Window
         });
     }
 
-    private void Verify_Click(object sender, RoutedEventArgs e)
+    private async void Verify_Click(object sender, RoutedEventArgs e)
     {
         var picker = new OpenFileDialog
         {
@@ -703,8 +718,21 @@ public partial class MainWindow : Window
             CheckFileExists = true
         };
         if (picker.ShowDialog(this) != true) return;
-        SavedFileCheck result = SavedFileInspector.Inspect(picker.FileName);
-        ActivityStatus.Text = result.Note;
+        await RunCancellableOperation(async token =>
+        {
+            ActivityStatus.Text = "저장한 파일의 형식을 확인하는 중입니다.";
+            try
+            {
+                SavedFileCheck result = await HwpInstallations.InspectWithTimeoutAsync(
+                    _ => SavedFileInspector.Inspect(picker.FileName), cancellationToken: token);
+                token.ThrowIfCancellationRequested();
+                ActivityStatus.Text = result.Note;
+            }
+            catch (TimeoutException)
+            {
+                ActivityStatus.Text = "파일 형식 확인이 지연됐습니다. 파일에 접근할 수 있는지 확인한 뒤 다시 시도하세요.";
+            }
+        });
     }
 
     private void Log_Click(object sender, RoutedEventArgs e)
@@ -773,6 +801,7 @@ public partial class MainWindow : Window
 
     private void UpdateButtons()
     {
+        VerifyButton.IsEnabled = !_busy;
         LaunchButton.IsEnabled = !_busy && _plan is not null &&
             string.Equals(HwpPath.Text, _plan.HwpPath, StringComparison.OrdinalIgnoreCase);
         LaunchButton.Content = !_useHook || _plan?.Hooked == false ? "일반 모드로 열기" : "한글 열기";

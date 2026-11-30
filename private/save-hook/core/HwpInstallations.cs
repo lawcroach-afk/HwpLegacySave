@@ -26,22 +26,28 @@ public static class HwpInstallations
     private static readonly string[] ProductNames = ["Hancom", "HNC", "한컴", "한글"];
     private const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 
-    public static async Task<T> InspectWithTimeoutAsync<T>(Func<CancellationToken, T> inspect, TimeSpan? timeout = null)
+    public static async Task<T> InspectWithTimeoutAsync<T>(Func<CancellationToken, T> inspect, TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
     {
-        using var cancellation = new CancellationTokenSource();
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         CancellationToken token = cancellation.Token;
         Task<T> work = Task.Run(() => inspect(token), token);
         Task delay = Task.Delay(timeout ?? TimeSpan.FromSeconds(8), token);
         try
         {
-            if (await Task.WhenAny(work, delay).ConfigureAwait(false) == work)
+            Task completed = await Task.WhenAny(work, delay).ConfigureAwait(false);
+            if (completed == work)
             {
-                return await work.ConfigureAwait(false);
+                if (work.IsCanceled) cancellationToken.ThrowIfCancellationRequested();
+                T result = await work.ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                return result;
             }
 
             // A Windows file operation already in progress may finish later.
             _ = work.ContinueWith(task => _ = task.Exception, CancellationToken.None,
                 TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            cancellationToken.ThrowIfCancellationRequested();
             throw new TimeoutException("Timed out while checking the Hangul installation.");
         }
         finally
@@ -106,22 +112,22 @@ public static class HwpInstallations
         }
     }
 
-    internal static string? ResolveLaunchPath(CancellationToken cancellationToken, string? settingsDirectory = null)
+    internal static (string? Path, bool Discovered) ResolveLaunchPath(CancellationToken cancellationToken,
+        string? settingsDirectory = null)
     {
         string? selected = SaveHookSettings.ReadSelectedPathRaw(settingsDirectory);
         if (selected is not null)
         {
-            return TryValidateSavedPath(selected, cancellationToken) ??
+            string path = TryValidateSavedPath(selected, cancellationToken) ??
                 throw new InvalidOperationException("지정한 한글 실행 파일을 찾을 수 없습니다. 런처에서 경로를 다시 지정하거나 [자동 선택]을 누르세요.");
+            return (path, false);
         }
 
         string? cached = SaveHookSettings.ReadDetectedPathRaw(settingsDirectory);
         if (cached is not null && TryValidateSavedPath(cached, cancellationToken) is string valid)
-            return valid;
+            return (valid, false);
 
-        string? found = FindPreferred(cancellationToken: cancellationToken);
-        SaveHookSettings.TryWriteDetectedPath(found, settingsDirectory);
-        return found;
+        return (FindPreferred(cancellationToken: cancellationToken), true);
     }
 
     /// <summary>이 PC에서 찾은 실행 가능한 Hwp.exe 전체(중복 제거, 탐지 순서).</summary>

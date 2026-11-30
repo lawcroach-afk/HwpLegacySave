@@ -158,10 +158,23 @@ public partial class App : Application
             // 한컴 업데이트나 기본 앱 변경으로 풀린 한글 문서 연결을 다시 감싼다(연동을 켠 사용자만).
             await Task.Run(TryRepairAssociation);
 
-            string? hwpPath = await HwpInstallations.InspectWithTimeoutAsync(
-                token => HwpInstallations.ResolveLaunchPath(token), TimeSpan.FromSeconds(15));
+            var (plan, useHook, discovered) = await HwpInstallations.InspectWithTimeoutAsync(token =>
+            {
+                var (hwpPath, fresh) = HwpInstallations.ResolveLaunchPath(token);
+                token.ThrowIfCancellationRequested();
+                if (hwpPath is null) return ((LaunchPlan?)null, false, fresh);
 
-            if (hwpPath is null)
+                bool enabled = SaveHookSettings.ReadHookEnabled();
+                LaunchPlan result = SaveHookLauncher.CreatePlan(hwpPath, SaveHookLauncher.DefaultProfilerPath,
+                    SaveHookLauncher.ProfilerClsid, ClrKind.NetFramework, SaveHookLauncher.DefaultExpectedSha256,
+                    forceRunWithoutHook: !enabled, allowCompatible: SaveHookSettings.ReadCompatibleEnabled());
+                return (result, enabled, fresh);
+            }, TimeSpan.FromSeconds(15));
+
+            if (discovered)
+                await Task.Run(() => SaveHookSettings.TryWriteDetectedPath(plan?.HwpPath));
+
+            if (plan is null)
             {
                 MessageBox.Show(
                     "한글 실행 파일(Hwp.exe)을 찾을 수 없습니다.\n한글 HWP 저장 런처(HwpSaveHook.exe)를 먼저 실행해 한글 경로를 지정해 주세요.",
@@ -170,16 +183,6 @@ public partial class App : Application
                     MessageBoxImage.Warning);
                 return 3;
             }
-
-            bool useHook = SaveHookSettings.ReadHookEnabled();
-            LaunchPlan plan = SaveHookLauncher.CreatePlan(
-                hwpPath,
-                SaveHookLauncher.DefaultProfilerPath,
-                SaveHookLauncher.ProfilerClsid,
-                ClrKind.NetFramework,
-                SaveHookLauncher.DefaultExpectedSha256,
-                forceRunWithoutHook: !useHook,
-                allowCompatible: SaveHookSettings.ReadCompatibleEnabled());
 
             RunningHangulState running = await Task.Run(() => HangulProcesses.GetStateForPath(plan.HwpPath,
                 plan.Hooked ? plan.TargetToken : null));

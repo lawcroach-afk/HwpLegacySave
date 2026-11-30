@@ -151,7 +151,7 @@ public static class SavedFileInspector
             using (Stream content = mime.Open())
             {
                 var buffer = new char[257];
-                using var reader = new StreamReader(content, Encoding.ASCII);
+                using var reader = new StreamReader(content, Encoding.ASCII, detectEncodingFromByteOrderMarks: false);
                 int read = reader.ReadBlock(buffer, 0, buffer.Length);
                 text = new string(buffer, 0, read).Trim();
             }

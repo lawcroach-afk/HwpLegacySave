@@ -472,8 +472,9 @@ public static class WindowsIntegration
             string? currentCommand = oldCommand?.GetValue(null) as string;
             if (repairTargets is not null && !CommandNeedsRepair(currentCommand, launcherExePath)) continue;
             bool alreadyWrapped = currentCommand is not null && IsWrapperCommand(currentCommand);
+            int backupIndex = backup.FindIndex(entry => string.Equals(entry.ProgId, progId, StringComparison.OrdinalIgnoreCase));
 
-            if (!alreadyWrapped && !backup.Any(entry => string.Equals(entry.ProgId, progId, StringComparison.OrdinalIgnoreCase)))
+            if (!alreadyWrapped && backupIndex < 0)
             {
                 string extKeyPath = $@"{prefix}\.hwp";
                 using RegistryKey? extension = !extensionHandled ? Registry.CurrentUser.OpenSubKey(extKeyPath) : null;
@@ -492,8 +493,14 @@ public static class WindowsIntegration
                 extensionHandled = true;
             }
 
+            if (!alreadyWrapped && backupIndex >= 0 && backup[backupIndex].PreviousCommand != currentCommand)
+            {
+                backup[backupIndex] = backup[backupIndex] with { PreviousCommand = currentCommand };
+                WriteAssociationBackup(backupFile, backup);
+            }
+
             string? originalCommand = alreadyWrapped
-                ? backup.FirstOrDefault(entry => string.Equals(entry.ProgId, progId, StringComparison.OrdinalIgnoreCase))?.PreviousCommand
+                ? (backupIndex >= 0 ? backup[backupIndex].PreviousCommand : null)
                 : currentCommand;
             if (!IsHangulCommand(originalCommand) && customProgId is null) originalCommand = ReadMachineCommand(progId);
 

@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Security.Cryptography;
@@ -216,7 +217,7 @@ Check("hash: missing file -> null", SaveHookLauncher.TryHashFile(Path.Combine(Pa
         SaveHookSettings.TryWriteDetectedPath(hwp2018, dir);
         SaveHookSettings.WriteSelectedPath(nested, dir);
         Check("discovery: transparent launch prefers the explicit selection over the cache",
-            HwpInstallations.ResolveLaunchPath(default, dir) == nested);
+            HwpInstallations.ResolveLaunchPath(default, dir) == (nested, false));
         File.Delete(nested);
         bool staleSelectionRejected = false;
         try { HwpInstallations.ResolveLaunchPath(default, dir); }
@@ -225,7 +226,7 @@ Check("hash: missing file -> null", SaveHookLauncher.TryHashFile(Path.Combine(Pa
         Check("discovery: a broken shortcut is ignored", HwpInstallations.ResolveInput(link).Count == 0);
         SaveHookSettings.WriteSelectedPath(null, dir);
         Check("discovery: automatic choice can use the detected path again",
-            HwpInstallations.ResolveLaunchPath(default, dir) == hwp2018);
+            HwpInstallations.ResolveLaunchPath(default, dir) == (hwp2018, false));
 
         File.WriteAllText(custom, "not an executable");
         Check("discovery: rejects a non-executable Hwp.exe", HwpInstallations.FindPreferred(custom) is null);
@@ -275,6 +276,31 @@ Check("hash: missing file -> null", SaveHookLauncher.TryHashFile(Path.Combine(Pa
     Check("ReJIT: unrelated PID and token do not change state",
         RejitLog.ReadStatus([Event("failed", 53), Event("request-accepted", token: "0x06000245")], pid)
         == RejitStatus.NotObserved);
+
+    string dir = NewTempDir();
+    using Process child = StartSelf("--self-sleep");
+    string log = Path.Combine(dir, "rejit.log");
+    try
+    {
+        File.WriteAllLines(log, [Event("il-installed", child.Id), Event("compiled", child.Id)]);
+        Check("ReJIT observation: a live child can report application",
+            await RejitLog.WaitAsync(child, log, waitForCompilation: true, timeout: TimeSpan.FromSeconds(2)) ==
+            RejitStatus.Applied);
+        child.Kill();
+        await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Check("ReJIT observation: an exited child with applied logs reports process exit",
+            await RejitLog.WaitAsync(child, log, waitForCompilation: true, timeout: TimeSpan.FromSeconds(2)) ==
+            RejitStatus.ProcessExited);
+        File.Delete(log);
+        Check("ReJIT observation: an exited child without logs reports process exit",
+            await RejitLog.WaitAsync(child, log, waitForCompilation: false, timeout: TimeSpan.FromSeconds(2)) ==
+            RejitStatus.ProcessExited);
+    }
+    finally
+    {
+        if (!child.HasExited) child.Kill();
+        Directory.Delete(dir, recursive: true);
+    }
 }
 
 {
@@ -303,6 +329,29 @@ Check("hash: missing file -> null", SaveHookLauncher.TryHashFile(Path.Combine(Pa
     }
     Check("discovery: subsequent inspection can complete",
         await HwpInstallations.InspectWithTimeoutAsync(_ => 42) == 42);
+}
+
+{
+    using var cancellation = new CancellationTokenSource();
+    var reading = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var releaseRead = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    Task<int> inspection = HwpInstallations.InspectWithTimeoutAsync(_ =>
+    {
+        reading.SetResult(true);
+        releaseRead.Task.GetAwaiter().GetResult();
+        return 42;
+    }, TimeSpan.FromMinutes(1), cancellation.Token);
+    bool cancelled = false;
+    try
+    {
+        await reading.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+        await inspection.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+    catch (OperationCanceledException error) { cancelled = error.CancellationToken == cancellation.Token; }
+    finally { releaseRead.TrySetResult(true); }
+    Check("inspection: caller cancels a blocked read without accepting its late result",
+        cancelled && inspection.IsCanceled);
 }
 
 if (args is ["--cli", string dotnet, string cli])
@@ -391,6 +440,18 @@ if (args is ["--cli", string dotnet, string cli])
             keygen.Code == 0 && File.Exists(keyFile) && keygen.Output.Trim().Length == 88);
         var keygenAgain = await RunCli("update-keygen", "--private-key-out", keyFile);
         Check("update-keygen: refuses to overwrite an existing key", keygenAgain.Code == 2);
+        string sharedKey = Path.Combine(keyDir, "concurrent-key.txt");
+        var concurrent = await Task.WhenAll(RunCli("update-keygen", "--private-key-out", sharedKey),
+            RunCli("update-keygen", "--private-key-out", sharedKey));
+        using (ECDsa persisted = ECDsa.Create())
+        {
+            persisted.ImportPkcs8PrivateKey(Convert.FromBase64String(File.ReadAllText(sharedKey)), out _);
+            ECParameters publicKey = persisted.ExportParameters(false);
+            string actual = Convert.ToBase64String([.. publicKey.Q.X!, .. publicKey.Q.Y!]);
+            Check("update-keygen: concurrent calls have one exclusive writer",
+                concurrent.Count(result => result.Code == 0 && result.Output.Trim() == actual) == 1 &&
+                concurrent.Count(result => result.Code == 2) == 1);
+        }
         bool usableKey = false;
         try
         {
@@ -412,6 +473,17 @@ if (args is ["--cli", string dotnet, string cli])
             signed.Code == 0 && File.Exists(manifest));
         Check("update-sign: the manifest verifies against the keygen key",
             UpdateManifestVerifier.Verify(File.ReadAllText(manifest), keygen.Output.Trim(), new Version(1, 0, 0)) is not null);
+        Check("update-verify: the release gate accepts the matching signature and ZIP",
+            Try(() => UpdateInstaller.VerifyRelease(manifest, artifact, new Version(9, 0, 0), keygen.Output.Trim())));
+        Check("update-verify: the release gate rejects a different version",
+            !Try(() => UpdateInstaller.VerifyRelease(manifest, artifact, new Version(9, 0, 1), keygen.Output.Trim())));
+        var mismatchedProductKey = await RunCli("update-verify", "--version", "9.0.0", "--artifact", artifact,
+            "--manifest", manifest);
+        Check("update-verify: the CLI uses the embedded product key", mismatchedProductKey.Code == 2);
+        string changedArchive = Path.Combine(keyDir, "changed.zip");
+        File.WriteAllBytes(changedArchive, [0x50, 0x4B, 0x03, 0x04, 0xFF]);
+        Check("update-verify: the release gate rejects a changed ZIP of equal length",
+            !Try(() => UpdateInstaller.VerifyRelease(manifest, changedArchive, new Version(9, 0, 0), keygen.Output.Trim())));
 
         var missingKey = await RunCli("update-sign", "--version", "9.0.0", "--artifact", artifact,
             "--url", "https://example.invalid/a.zip", "--out", manifest + ".2",
@@ -425,6 +497,20 @@ if (args is ["--cli", string dotnet, string cli])
             "--url", "https://example.invalid/a.zip", "--out", manifest + ".4",
             "--private-key-env", keyEnv);
         Check("update-sign: bad version is rejected", badVersion.Code == 2);
+        var badUrl = await RunCli("update-sign", "--version", "9.0.0", "--artifact", artifact,
+            "--url", "https://", "--out", manifest + ".5", "--private-key-env", keyEnv);
+        Check("update-sign: malformed HTTPS URL is rejected before reading a key",
+            badUrl.Code == 2 && !badUrl.Error.Contains(keyEnv) && !File.Exists(manifest + ".5"));
+        foreach (long size in new[] { 0L, UpdateManifestVerifier.MaxArtifactBytes + 1 })
+        {
+            string invalidArchive = Path.Combine(keyDir, $"invalid-{size}.zip");
+            string rejectedManifest = manifest + $".{size}";
+            using (var invalid = File.Create(invalidArchive)) invalid.SetLength(size);
+            var rejected = await RunCli("update-sign", "--version", "9.0.0", "--artifact", invalidArchive,
+                "--url", "https://example.invalid/a.zip", "--out", rejectedManifest, "--private-key-env", keyEnv);
+            Check($"update-sign: rejects invalid ZIP length {size} before reading a key",
+                rejected.Code == 2 && !rejected.Error.Contains(keyEnv) && !File.Exists(rejectedManifest));
+        }
     }
     finally
     {
@@ -736,6 +822,17 @@ if (args is ["--cli", string dotnet, string cli])
         foreach (string progId in repairProgIds)
             Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree($@"{testRegistryRoot}\{progId}", false);
         File.Delete(backupFile);
+
+        const string upgradedCommand = @"""C:\New Office\Hwp.exe"" /updated ""%1""";
+        using (var command = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RepairKey(testProgId))!)
+            command.SetValue(null, hncCommand);
+        WindowsIntegration.EnableFileAssociation(launcherExe, settingsDir, testRegistryRoot, testProgId, true);
+        using (var command = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RepairKey(testProgId), writable: true)!)
+            command.SetValue(null, upgradedCommand);
+        bool repaired = WindowsIntegration.RepairAssociationCommands(launcherExe, settingsDir, testRegistryRoot, [testProgId]);
+        WindowsIntegration.DisableFileAssociation(settingsDir, testRegistryRoot, testProgId);
+        Check("assoc repair: disabling restores the latest unwrapped command", repaired &&
+            ReadRepairCommand(testProgId) == upgradedCommand);
 
         // 다른 앱이 그 사이 명령을 바꿨으면 끌 때 덮어쓰지 않는다.
         const string foreignCommand = @"""C:\Other\Viewer.exe"" ""%1""";
@@ -1067,6 +1164,31 @@ if (args is ["--cli", string dotnet, string cli])
         }
 
         string hwpx = Path.Combine(dir, "saved.hwpx");
+        string exportRoot = Path.Combine(dir, "export-work");
+        (string Work, string Partial) CreateExportJob()
+        {
+            Guid job = Guid.NewGuid();
+            string work = Path.Combine(exportRoot, job.ToString("N"));
+            Directory.CreateDirectory(work);
+            File.WriteAllText(Path.Combine(work, "lease"), "");
+            File.WriteAllText(Path.Combine(work, "destination"), dir);
+            File.WriteAllText(Path.Combine(work, "document"), "conversion data");
+            string partial = Path.Combine(dir, $".hwp-export-{job:N}.tmp");
+            File.WriteAllText(partial, "partial output");
+            return (work, partial);
+        }
+        var abandoned = CreateExportJob();
+        var active = CreateExportJob();
+        using (var activeLease = new FileStream(Path.Combine(active.Work, "lease"), FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            HwpxExport.CleanupAbandonedExports(exportRoot, DateTime.UtcNow);
+            Check("export cleanup: recent jobs are preserved", File.Exists(abandoned.Partial));
+            HwpxExport.CleanupAbandonedExports(exportRoot, DateTime.UtcNow.AddDays(2));
+            Check("export cleanup: abandoned data is reclaimed without affecting an active job or final output",
+                !Directory.Exists(abandoned.Work) && !File.Exists(abandoned.Partial) &&
+                Directory.Exists(active.Work) && File.Exists(active.Partial) &&
+                File.ReadAllBytes(published).SequenceEqual(expectedHwp));
+        }
         using (var zip = ZipFile.Open(hwpx, ZipArchiveMode.Create))
         {
             using (var writer = new StreamWriter(zip.CreateEntry("mimetype").Open())) writer.Write("application/hwp+zip");
@@ -1075,6 +1197,16 @@ if (args is ["--cli", string dotnet, string cli])
         }
         Check("savedfile: HWPX package is an HWPX candidate",
             SavedFileInspector.Inspect(hwpx).Kind == SavedFileKind.HwpxCandidate);
+        string bomHwpx = Path.Combine(dir, "mime-bom.hwpx");
+        File.Copy(hwpx, bomHwpx);
+        using (var zip = ZipFile.Open(bomHwpx, ZipArchiveMode.Update))
+        {
+            zip.GetEntry("mimetype")!.Delete();
+            using var mime = zip.CreateEntry("mimetype").Open();
+            mime.Write([0xEF, 0xBB, 0xBF, .. Encoding.ASCII.GetBytes("application/hwp+zip")]);
+        }
+        Check("savedfile: a UTF-8 BOM in mimetype is rejected",
+            SavedFileInspector.Inspect(bomHwpx).Kind == SavedFileKind.Unknown);
         using (var zip = ZipFile.Open(hwpx, ZipArchiveMode.Update))
             zip.CreateEntry("Contents/header.xml");
         Check("savedfile: duplicate HWPX streams are rejected",
@@ -1389,6 +1521,47 @@ if (args is ["--cli", string dotnet, string cli])
                 File.ReadAllText(Path.Combine(install, "HwpSaveHook.exe")) == "old-exe" &&
                 !File.Exists(Path.Combine(install, "LICENSE")) && File.ReadAllText(unrelated) == "keep this");
         }
+        SeedInstall();
+        using (Process interrupted = StartSelf("--self-interrupt-update", payload, install))
+        {
+            if (!interrupted.WaitForExit(10_000))
+            {
+                interrupted.Kill();
+                interrupted.WaitForExit();
+            }
+            Check("apply recovery retry: interrupted fixture has a pending journal", interrupted.ExitCode == 77 &&
+                UpdateTransaction.HasPendingRecovery(install));
+        }
+        string helperCopy = Path.Combine(dir, "recovery-helper.exe");
+        string installedExe = Path.Combine(install, "HwpSaveHook.exe");
+        string installedConfig = Path.Combine(install, "HwpSaveHook.exe.config");
+        File.Copy(installedExe, helperCopy);
+        using (UpdateTransaction.Acquire(install))
+        {
+            bool firstFailed = false;
+            using (var lockConfig = new FileStream(installedConfig, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                try { UpdateInstaller.RecoverPendingUpdate(install, helperCopy, () => false); }
+                catch (System.ComponentModel.Win32Exception) { firstFailed = true; }
+            }
+            Check("apply recovery retry: a locked dependency leaves the launcher untouched",
+                firstFailed && File.ReadAllText(installedExe) == "new-exe");
+
+            // Model a crash after restoring the old EXE and before retiring the journal.
+            File.Copy(Path.Combine(UpdateTransaction.WorkPath(install), "backup", "HwpSaveHook.exe"), installedExe, overwrite: true);
+            Check("apply recovery retry: unrelated launcher contents are rejected",
+                !UpdateTransaction.MatchesRecoveryLauncher(install, artifact));
+            using (var rollbackScanner = new FileStream(Path.Combine(UpdateTransaction.WorkPath(install), "backup", "HwpSaveHook.exe"),
+                       FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Check("apply recovery retry: original helper finishes after the launcher has already been restored",
+                    UpdateInstaller.RecoverPendingUpdate(install, helperCopy, () => false).Status == "rolled-back" &&
+                    File.ReadAllText(installedConfig) == "old-config" && !UpdateTransaction.HasPendingRecovery(install));
+            }
+        }
+        UpdateTransaction.CleanupCommitted(install);
+        Check("apply recovery retry: startup cleans leftover completed rollback files",
+            !Directory.Exists(UpdateTransaction.WorkPath(install)));
         Check("apply recovery: the runtime guard permits launch after recovery",
             UpdateTransaction.UseRuntimeFiles(install, () => started = true) && started);
         Check("apply: launching holds the same installation lock used by replacement",
@@ -1529,6 +1702,44 @@ using (var cancelled = new CancellationTokenSource())
     }
     catch (OperationCanceledException error) { stopped = error.CancellationToken == cancelled.Token; }
     Check("download: caller cancellation is distinct from a deadline", aborted && stopped);
+}
+
+{
+    int attempts = 0;
+    int value = UpdateInstaller.RetryDownload(() =>
+    {
+        if (++attempts == 1) throw new WebException("transient", WebExceptionStatus.ConnectFailure);
+        return 42;
+    }, CancellationToken.None);
+    Check("download retry: a transient failure can recover in one retry", attempts == 2 && value == 42);
+
+    attempts = 0;
+    bool validationFailed = false;
+    try
+    {
+        UpdateInstaller.RetryDownload<int>(() =>
+        {
+            attempts++;
+            throw new InvalidDataException("size validation");
+        }, CancellationToken.None);
+    }
+    catch (InvalidDataException) { validationFailed = true; }
+    Check("download retry: a validation failure is not retried", attempts == 1 && validationFailed);
+
+    using var cancelled = new CancellationTokenSource();
+    attempts = 0;
+    bool stopped = false;
+    try
+    {
+        UpdateInstaller.RetryDownload<int>(() =>
+        {
+            attempts++;
+            cancelled.Cancel();
+            throw new WebException("transient", WebExceptionStatus.ConnectFailure);
+        }, cancelled.Token);
+    }
+    catch (OperationCanceledException error) { stopped = error.CancellationToken == cancelled.Token; }
+    Check("download retry: cancellation stops before the second request", stopped && attempts == 1);
 }
 
 using (Process worker = StartSelf("--self-sleep"))

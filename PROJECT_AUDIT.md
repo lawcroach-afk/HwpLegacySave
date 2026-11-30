@@ -1,150 +1,152 @@
 # Project Audit
 
-감사 기준은 2026-11-29 KST, `main`의 `4636793`과 제품 버전 v1.4.2다. 이 문서는 현재 버전을 기준으로 갱신했다. 이전 보고서와 v1.4.1·v1.4.2 조치 이력은 Git의 해당 커밋에 남아 있으며, 후속 보고서 [PROJECT_AUDIT_2.md](PROJECT_AUDIT_2.md)도 참고했다.
+감사 기준일은 2026-11-30 KST이며, 대상은 `main`의 `67ee920`과 제품 버전 v1.4.3이다. 이 문서는 기존 루트 감사 보고서를 현재 버전 기준으로 갱신한 것이다. 이전 보고서는 Git 이력에서 확인할 수 있다. [후속 감사 기록](PROJECT_AUDIT_2.md)
 
-**후속 구현 상태.** 아래 평가와 줄 번호는 위 기준 커밋에 대한 기록이다. 후속 변경에서 ISSUE-001의 추정 PID 강제 종료를 제거하고 COM 종료를 확인할 수 없을 때 안내하도록 했다. ISSUE-002는 런처 실행 경계에 설치 잠금과 복구 저널 검사를 추가했고, ISSUE-003은 자동 복구 쓰기를 대상 ProgId로 제한했다. 로그 조회 한도, 격리된 업데이트 작업 폴더 정리, 내보내기 스트리밍 및 취소 검사, 개발·사용 안내도 수정했다. 후속 자체 테스트 212개, x86 프로파일러 로드와 WPF 시작 검사가 통과했다. 실제 한글과 탐색기에서 수행할 시험은 [수동 검증 체크리스트](docs/MANUAL-VERIFICATION.md)에 있다.
+**후속 구현.** 아래 평가는 감사 기준 커밋의 상태를 기록한다. 후속 변경에서 ISSUE-001~003을 수정하고, 내보내기 임시 파일 회수, 일시적 다운로드 오류 재시도, 게시 매니페스트의 버전 역행 차단을 추가했다. Release 자체 테스트 224개, WPF 시작 검사, 새로 빌드한 x86 DLL의 CLR 인스턴스 검사가 통과했다. 게시 버전 검사는 로컬 임시 매니페스트에서 이전·동일·새 버전으로 확인했다. 실제 한글 저장·COM·탐색기 및 GitHub 배포 검증은 수동 체크리스트에 남겼다. [수동 검증](docs/MANUAL-VERIFICATION.md)
+
+이후 실행 상태, 파일 읽기 제한 시간, 배포 서명을 추가로 감사하고 수정했다. 적용 내용과 검증 결과는 후속 보고서에 기록했다. [추가 감사 및 조치](PROJECT_AUDIT_3.md)
 
 ## 1. Executive Summary
 
-**전체 위험도는 높음이다.** 지원 빌드의 정적 판정, 배포 프로파일러 로드, WPF 시작, 런처 자체 테스트 204개가 통과했다. 실제 한글과 Windows 셸이 호출을 이어받거나 두 런처가 동시에 동작할 때는 다음 세 경계에 빈틈이 있다.
+**전체 위험도는 높음이다.** Windows 런처 자체 테스트 213개, WPF 시작 검사, 기존 x86 DLL의 CLR 프로파일러 인스턴스화 검사가 통과했다. 업데이트 복구와 파일 연결 복원에서는 격리된 입력으로 상태 불일치를 재현했다. GUI와 바로가기의 설치 경로 처리 차이는 코드에서 확인했다.
 
-| 순서 | 문제 | 우선순위 / 신뢰도 |
+| 우선순위 | 신뢰도 | 핵심 문제 |
 | --- | --- | --- |
-| 1 | 내보내기 정리가 COM 소유권을 증명하지 못한 한글 프로세스를 강제 종료할 수 있다. | High / Likely |
-| 2 | 업데이트가 교체 중 중단되면 이미 열린 런처에서 복구 전 설치 파일을 사용할 수 있다. | High / Confirmed |
-| 3 | 일부 ProgId의 자동 복구가 다른 런처를 가리키는 ProgId까지 덮어쓴다. | Medium / Confirmed |
+| High | Confirmed | 업데이트 복구에서 EXE가 먼저 롤백되고 뒤의 파일 복원에 실패하면, 기존 복구 도우미에서 [확인]을 다시 눌러도 설치 EXE 비교를 통과할 수 없다. |
+| Medium | Confirmed | 자동 복구가 한글의 새 열기 명령을 감싼 뒤 연동을 끄면 오래된 명령을 복원할 수 있다. |
+| Medium | Confirmed | 직접 지정한 한글이 사라지면 GUI는 다른 설치를 실행할 수 있지만, 같은 설정의 바로가기와 탐색기 실행은 중단된다. |
 
-**데이터 유실 가능성은 있다.** ISSUE-001에서 별도로 열린 한글을 잘못 종료하면 그 창에서 저장하지 않은 작업이 유실될 수 있다. 실제 유실은 관찰하지 않았다. 내보내기 결과는 같은 폴더에서 구조를 검사한 뒤 기존 파일을 덮어쓰지 않는 방식으로 게시한다. 업데이트 중단의 확인된 영향 범위는 런처 설치 파일과 저장 모드의 동작이다.
+**사용자 문서의 손상·유실은 확인되지 않았다.** 확인된 무결성 영향은 일부만 복원된 설치 파일과 갱신된 사용자별 파일 연결 값에 있다. 저장 경로 선택의 불일치는 사용자가 예상한 한글 버전이나 HWP 저장 유지 적용 여부에 영향을 줄 수 있다. 내보내기는 원본을 읽고, 후보 검사와 덮어쓰기 없는 이동으로 새 파일을 게시한다.
 
-가장 먼저 내보내기의 프로세스 소유권 확인과 종료 경계를 수정한다. 이어 업데이트 복구 확인을 실제 실행 경계에 두고, 자동 파일 연결 복구의 쓰기 대상을 제한한다.
+가장 먼저 업데이트 복구의 재시도 경계를 수정한다. 이어 자동 재연동 이후의 복원 대상을 바로잡고 직접 지정 경로의 실패 정책을 통일한다.
 
 ## 2. Project Understanding
 
-한글 HWP 저장 런처는 지원하는 Windows 한글 프로세스에서 HWP5 저장을 유지한다. 별도 내보내기 기능은 설치된 한글 오토메이션으로 HWPX를 새 HWP 파일로 변환한다. 지원이 검증된 저장 유지 대상은 한글 2022 교육기관용 x86 `12.0.0.4645`이며, 실험 모드는 x86 CLR 및 저장 변환 메서드의 구조 판정과 사용자 동의를 거친다.
+HwpLegacySave는 Windows에서 지원하는 한글 빌드의 저장 시 HWP5 형식을 유지하는 런처다. 검증 목록에는 한글 2022 교육기관용 x86 `12.0.0.4645`가 있으며, 실험 모드는 x86 CLR 및 대상 메서드 구조 확인과 사용자 동의를 거친다. HWPX 내보내기는 Windows에 등록된 한글 오토메이션을 사용한다.
 
-| 기능 | 진입점에서 결과까지 |
+| 기능 | 입력부터 결과까지 |
 | --- | --- |
-| 설치 검색·선택 | WPF `App_Startup → MainWindow.Scan / SelectPath` 또는 CLI `list / inspect / plan` → `HwpInstallations`의 레지스트리·바로가기·파일 탐색과 경로 검증 → `HwpBuildInspector`의 PE·메타데이터 검사 및 `SaveHookLauncher.CreatePlan` → 선택 경로·탐지 캐시 기록 또는 계획·오류 표시 |
-| 저장 유지 | WPF `MainWindow.Start` 또는 CLI `launch` → 실행 파일과 계획 재검사 → `SaveHookLauncher.Launch → StartSingleInstance → Process.Start` → 자식에만 CLR 환경 전달 → x86 프로파일러의 `ModuleLoadFinished → RequestOnWorker → GetReJITParameters` → 실제 저장은 한글 → `RejitLog.WaitAsync`와 GUI·CLI 상태 |
-| 탐색기·바로가기 | WPF `AssocChanged / Shortcut_Click → WindowsIntegration` → HKCU ProgId 및 백업 또는 바탕화면 `.lnk` → `App_Startup --open → RunTransparentAsync` → 저장된 경로와 모드, 현재 프로세스 상태 확인 및 필요 시 사용자 확인 → `LaunchTransparentCore`에서 잠금 안에 상태 재확인 → 한글이 문서를 열거나 기존 인스턴스로 전달 |
-| 저장 형식 검사·내보내기 | WPF 파일 선택 또는 CLI `export-hwp` → `HwpxExport.ExportAsync`에서 HWPX 구조와 출력 경로 검사 → 별도 STA 도우미 `RunWorker → ReadHwpData` → 등록된 `HWPFrame.HwpObject`의 `Open / GetTextFile / Clear / Quit` → 임시 응답 → `PublishHwp`에서 HWP5 후보 검사 후 이동, 실패 시 정리 및 오류 표시 |
-| 업데이트·복구 | WPF `CheckForUpdate / InstallUpdate → UpdateInstaller.Check / Stage / LaunchHelper` → HTTPS, 서명·만료·버전 및 ZIP 해시·크기 검사 → `App.ApplyUpdate → UpdateInstaller.Apply → UpdateTransaction.Replace` → 설치 잠금, 재검증, 시작 검사, 백업·저널 기록, 파일 교체·커밋 → 결과 기록과 재시작. 복구는 `App_Startup → LaunchRecoveryHelper → RecoverAfterParentExit → Recover`로 진행 |
+| 설치 검색·선택 | WPF `App_Startup → MainWindow.Scan / SelectPath`, CLI `list / inspect / plan` → 사용자 입력, 레지스트리, 바로가기, 프로세스 및 설치 폴더 → `HwpInstallations` 검증 → `HwpBuildInspector` 및 `CreatePlan` → UI·JSON 결과와 GUI 선택 경로·탐지 캐시 |
+| HWP 저장 유지 | GUI `MainWindow.Start` 또는 CLI `launch` → `CreatePlan`의 해시·PE·메타데이터 확인 → `SaveHookLauncher.Launch → StartSingleInstance → Process.Start` → 자식에 CLR 환경 전달 → x86 DLL의 `ModuleLoadFinished → RequestOnWorker`, CLR의 `GetReJITParameters` 및 컴파일 콜백 → 한글이 문서 저장 → `RejitLog`에서 요청 접수·적용·실패 판독 |
+| 바로가기·탐색기 | `Shortcut_Click / AssocChanged → WindowsIntegration` → 바탕화면 `.lnk` 또는 HKCU ProgId와 백업 → `App_Startup --open → RunTransparentAsync → ResolveLaunchPath` → 열린 한글의 설치 경로·상태 확인과 필요한 사용자 확인 → `LaunchTransparent → LaunchTransparentCore`에서 잠금 안에 재확인 → 한글에 인수 전달 |
+| 내보내기·형식 확인 | `Export_Click` 또는 CLI `export-hwp → HwpxExport.ExportAsync` → HWPX 구조, 출력 확장자·존재 여부 검사 → STA 도우미 `RunWorker → ReadHwpData` → COM `Open / GetTextFile / Clear / Quit` → 임시 응답·데이터 → `PublishHwp`에서 후보 검사 후 같은 폴더에서 이동 → 결과·취소·종료 경고. WPF의 형식 확인은 별도로 `SavedFileInspector` 사용 |
+| 업데이트 | `CheckForUpdate / InstallUpdate → UpdateInstaller.Check / Stage / LaunchHelper` → HTTPS·서명·만료·버전·ZIP 크기·해시 검증 → `App.ApplyUpdate → UpdateInstaller.Apply → UpdateTransaction.Replace` → 잠금, 재검증, 시작 검사, 백업·저널·교체·커밋 → 결과 기록 및 재실행. 중단 시 `App_Startup → LaunchRecoveryHelper → RecoverAfterParentExit → Recover` |
 
-공용 C# 코어는 WPF에서 .NET Framework 4.8 x64 실행 파일에 포함되고, CLI와 자체 테스트에서는 .NET 10 Windows 프로젝트로 참조된다. 네이티브 DLL은 MSVC로 빌드한 x86 CLR 프로파일러다. 외부 의존성은 Windows 레지스트리·셸·COM·구조적 저장소, 설치된 한글, GitHub의 업데이트 매니페스트 및 릴리스 ZIP이다. 릴리스 서명 키는 빌드 워크플로에서 사용하고 제품에는 검증 공개키를 둔다.
+WPF는 .NET Framework 4.8 x64이며 공용 C# 소스를 EXE에 포함한다. CLI와 자체 테스트는 .NET 10 Windows에서 공용 코어 프로젝트를 참조하며, MSVC로 별도의 x86 네이티브 DLL을 빌드한다. 런타임 외부 의존성은 Windows 레지스트리, 셸, COM 및 구조적 저장소, 설치된 한글, GitHub 업데이트 매니페스트와 릴리스 ZIP이다. 배포물에는 ECDSA P-256 검증 공개키가 있고, 서명 개인키는 릴리스 작업에서 사용한다.
 
-DB가 없으며 스키마·마이그레이션 대신 사용자별 파일과 레지스트리, 설치 폴더의 파일 트랜잭션을 사용한다. `%LOCALAPPDATA%\HwpSaveHook`에 모드·선택 경로·탐지 캐시·연동 백업·로그·업데이트 작업/결과를 저장한다. 연동 변경은 사용자 SID별 전역 뮤텍스, 한글 시작·변환·일부 업데이트 작업은 Windows 세션별 뮤텍스, 업데이트 파일 교체는 설치 폴더별 배타 파일 잠금을 사용한다.
+모드·직접 지정 경로·탐지 캐시·연동 백업·로그·업데이트 작업과 결과는 `%LOCALAPPDATA%\HwpSaveHook`에 저장한다. 연동 변경은 HKCU와 사용자별 뮤텍스, 한글 시작과 COM 실행 구간은 세션별 뮤텍스, 설치 교체는 설치 폴더의 배타 파일 잠금과 백업·저널을 사용한다. 문서는 한글에서 저장하며 DB 트랜잭션과 마이그레이션은 적용 대상이 없다.
 
 ## 3. Audit Coverage & Limitations
 
-- 루트 [README.md](README.md), [빌드 가이드](docs/BUILD.md), [호환성 문서](docs/VERSION-COMPATIBILITY.md), [수동 검증 체크리스트](docs/MANUAL-VERIFICATION.md), [설계](docs/superpowers/specs/2026-11-26-hwp-save-hook-design.md), [검증 기록](docs/superpowers/specs/2026-11-26-hwp-save-hook-rejit-handoff.md), [업데이트 명세](updates/README.md), 프로젝트 파일·빌드 스크립트·릴리스/갱신 워크플로를 확인했다. 루트에 `CLAUDE.md`와 `AGENTS.md` 파일이 없어 세션으로 전달된 CodeGraph 우선 및 `main` 작업 규칙을 적용했다.
-- CodeGraph MCP의 `codegraph_explore`로 WPF 시작과 투명 실행, GUI·CLI의 내보내기 공용 경로, 파일 연결 자동 복구, 업데이트 교체·복구·잠금, 네이티브 ReJIT와 로그 판독 관련 호출부를 확인했다. XAML 이벤트, 자식 프로세스 실행 인수, COM 호출, CLR 콜백과 YAML 워크플로는 소스와 설정으로 연결했다. CodeGraph의 자동 호출 관계는 동적 라이브러리 내부 동작이나 실행 순서를 증명하지 않는다.
-- 감사 호스트는 Windows ARM64이며 로컬 x64 .NET SDK 10.0.404와 MSVC x86 도구를 사용했다. 기존 복원 자산으로 CLI와 테스트를 Release 빌드했고 두 빌드 모두 경고·오류가 0개였다. CLI 경로를 넘겨 런처 자체 테스트를 실행해 **204/204 통과**했다. 설치된 한글의 MVID·토큰과 IL 지문은 테스트에서 읽기 전용으로 확인했다.
-- x86 DLL을 새로 빌드하고 WPF를 임시 폴더에 Release 게시했다. 게시본과 같은 DLL을 대상으로 `build-and-probe.ps1 -ProfilerPath`가 로드·클래스 팩터리 및 CLR 콜백 인터페이스 검사를 통과했고, 새 WPF의 `--smoke`도 종료 코드 0이었다. 프로브는 실제 한글 저장 시 ReJIT된 코드가 실행됐다는 증거로 사용하지 않았다.
-- 실제 한글의 저장·COM 변환·탐색기 기본 앱 전환, 복수 로그인 세션, 물리 x64 Windows 및 실제 GitHub 다운로드·설치와 CI 게시를 실행하지 않았다. 테스트의 가짜 프로세스, 임시 폴더와 격리된 레지스트리 키를 사용했다. Linux·macOS는 제품 지원 범위 밖이다. 이번 이슈의 재현 조건은 코드 또는 테스트로 확인된 범위와 수동 확인이 남은 범위를 각 항목에 표시했다.
+- 루트와 소스 디렉터리의 README, 빌드·호환성·설계·수동 검증 문서, 업데이트 명세, 프로젝트 설정·솔루션·빌드 스크립트, 릴리스·매니페스트 갱신 워크플로를 확인했다. 루트에 `CLAUDE.md`와 `AGENTS.md` 파일이 없어 세션으로 전달받은 CodeGraph와 Git 작업 규칙을 적용했다. [README](README.md) · [빌드](docs/BUILD.md) · [호환성](docs/VERSION-COMPATIBILITY.md) · [설계](docs/superpowers/specs/2026-11-26-hwp-save-hook-design.md) · [수동 검증](docs/MANUAL-VERIFICATION.md) · [업데이트 명세](updates/README.md)
+- CodeGraph MCP의 `codegraph_explore`를 먼저 사용했다. `Apply → Replace → Recover` 호출 경로, `ExportAsync`의 GUI·CLI 호출자와 `PublishHwp`, `EnableAssociationCore`의 등록·복구 호출자, `ResolveLaunchPath`와 경로 탐지, `Launch`와 세션 잠금, `ReadRunning`의 로그 판독 호출 관계를 확인했다. XAML 이벤트, 프로세스 인수, COM·CLR의 런타임 연결, PowerShell·YAML과 출력에서 생략된 분기는 직접 확인했다. 그래프의 호출 관계만으로 스레드·프로세스 간 순서나 외부 구현 동작을 판정하지 않았다.
+- Windows ARM64에서 로컬 .NET SDK 10.0.404와 기존 복원 자산을 사용했다. Release CLI 빌드는 경고·오류 0개였고, CLI DLL을 전달한 Release 자체 테스트는 **213/213 통과**했다. 테스트 안에서 설치된 한글의 MVID·토큰·IL 지문도 읽기 전용으로 확인했다.
+- WPF를 임시 폴더로 Release 게시해 기존 x86 DLL을 함께 배치했고 `--smoke`의 종료 코드가 0이었다. `build-and-probe.ps1 -ProfilerPath`로 같은 기존 DLL의 로드, 클래스 팩터리, CLR 프로파일러 콜백 인터페이스 생성을 확인했다. 네이티브 DLL 자체의 재빌드는 수행하지 않았다.
+- v1.4.3에 반영된 이전 감사 조치도 확인했다. 내보내기는 추정한 한글 PID를 강제 종료하지 않고, 실행 경계에서 미완료 업데이트 저널을 검사하며, 파일 연결 자동 복구의 쓰기 대상을 개별 ProgId로 제한한다. 이번 이슈는 그 조치 이후에 남은 경로에서 확인했다.
+- 추가로 임시 디렉터리와 고유한 HKCU 테스트 키를 사용해 재연동 후 복원과 부분 롤백을 확인했다. 복구 시험은 실제 `Recover`와 EXE 내용 비교 함수를 호출했고 GUI 도우미의 대화상자는 코드로 추적했다. 운영 파일 연결, 설치 디렉터리, 사용자 문서를 변경하지 않았다.
+- 실제 한글 저장·COM 변환, 탐색기 기본 앱 전환, 물리 x64 PC, 복수 로그인 세션, 실제 GitHub 다운로드·설치와 Actions 게시를 실행하지 않았다. Linux·macOS는 Windows WPF·COM·CLR 구성의 제품 지원 범위 밖이다. [수동 검증 체크리스트](docs/MANUAL-VERIFICATION.md)
 
 ## 4. High-Risk Issues
 
-### [ISSUE-001] 내보내기를 취소할 때 별도로 열린 한글을 강제 종료할 수 있다
+아래 위치의 파일은 `private/save-hook/` 기준이다.
 
-- **위치** `core/HwpxExport.cs`의 `RunWorker`(22행), `SessionHangulProcesses`(95행), `RecordServer`(116행), `TerminateRecordedServer`(129행), `ReadHwpData`(245행). 파일 경로는 `private/save-hook/` 기준이다.
-- **우선순위** High
-- **신뢰도** Likely
-- **문제** COM 활성화 전후에 같은 세션에서 새로 나타난 `Hwp.exe`가 하나면 그 프로세스를 내보내기 서버로 기록한다. 작업 취소나 시간 초과 때 기록된 PID와 시작 시각이 맞으면 해당 프로세스를 강제 종료한다. 프로세스가 그대로임을 확인하는 정보로는 COM 객체가 그 프로세스에 속하는지 판단할 수 없다.
-- **발생 조건** 두 스냅샷 사이에 사용자가 시작 메뉴 등으로 독립적으로 한글을 열고, 실제 COM 서버의 생성·종료 또는 스냅샷 접근 실패가 겹쳐 새 사용자 프로세스만 관찰된다. 이후 내보내기가 취소되거나 오류로 끝나야 한다.
-- **영향** 사용자가 직접 연 한글 창이 닫힐 수 있고, 저장하지 않은 편집이 있었다면 유실될 수 있다. 실제 COM 스케줄링과 사용자 문서 유실은 재현하지 않았다.
-- **근거** `ReadHwpData`는 `Activator.CreateInstance` 직전에 목록을 얻고 반환 직후에 차이를 계산한다. `SessionHangulProcesses`는 조회 실패를 건너뛴다. `RecordServer`는 관찰된 추가 항목 수만 확인한다. 부모 정리와 watchdog 모두 `TerminateRecordedServer`를 호출한다.
-- **반증 확인** 시작 시 한글 실행 여부 검사와 세션별 뮤텍스는 동일 런처 계열의 동시 시작을 제어한다. 시작 메뉴에서의 독립 실행은 이 잠금에 참여하지 않는다. 추가 항목이 둘 이상이면 기록하지 않는 방어와 PID 재사용 방어는 이미 있다. 관찰된 항목이 하나지만 소유권이 틀린 경우는 그대로 남는다. 자체 테스트는 모호한 목록과 PID 재사용, 기록된 가짜 프로세스의 종료를 검증한다.
-- **호출/영향 범위** CodeGraph에서 WPF `Export_Click`과 CLI `ExportHwp`가 `ExportAsync`로 합류하는 관계, `RunWorker → ReadHwpData`와 정리 호출을 확인했다. COM 서버 내부의 프로세스 선택은 동적 경계다.
-- **권장 수정 방향** COM 세션과 연결된 프로세스 식별 정보를 확인한 경우에만 강제 종료를 허용한다. 확인 수단이 없는 설치에서는 귀속이 불명확한 프로세스를 남기고 종료 상태를 안내한다.
-- **필요한 회귀 테스트** 독립적으로 시작한 테스트 프로세스 하나만 감지되고 소유권 증거가 없는 상황에서 취소 시 그 프로세스가 살아 있어야 한다. 귀속을 확인한 격리 테스트 서버는 취소·제한 시간 종료 뒤 정리돼야 한다. 양쪽에서 원본과 기존 출력의 해시가 유지돼야 한다.
+### [ISSUE-001] 일부 롤백 후 기존 복구 도우미의 재시도가 막힌다
 
-### [ISSUE-002] 열린 런처에서 업데이트 복구 대기 중에도 한글을 열 수 있다
-
-- **위치** `gui/App.xaml.cs`의 `App_Startup`(49행 부근), `gui/MainWindow.xaml.cs`의 `Start`(534행), `core/SaveHookLauncher.cs`의 `Launch`(325행)와 `StartSingleInstance`(436행), `core/UpdateTransaction.cs`의 `Replace`(41행)와 `HasPendingRecovery`(35행), `core/UpdateInstaller.cs`의 `Apply`(241행)와 `RecoverAfterParentExit`(392행).
+- **위치** `core/UpdateTransaction.cs`의 `Replace`(64행)·`Recover`(122행), `core/UpdateInstaller.cs`의 `RecoverAfterParentExit`(394행), `gui/App.xaml.cs`의 `ApplyUpdate`(83행).
 - **우선순위** High
 - **신뢰도** Confirmed
-- **문제** WPF 시작 시에는 미커밋 저널을 확인하지만, 이미 열린 창의 [한글 열기]는 실행 직전 저널을 확인하지 않는다. 업데이트 도우미가 중단되고 잠금이 풀리면 이 창은 복구 대기 상태에서도 실행을 시도한다.
-- **발생 조건** 같은 설치본의 런처 창 두 개 중 한쪽에서 업데이트하고, 저널을 기록해 일부 파일을 교체한 뒤 커밋 전에 도우미가 중단된다. 이미 열려 있던 다른 창에서 한글이 꺼진 상태로 실행한다.
-- **영향** 기존 런처 코드와 교체된 프로파일러·설정이 함께 사용될 수 있다. 버전 조합에 따라 저장 모드 실패나 상태 오판이 가능하다. 그때 한글이 시작되면 정상 복구 도우미는 한글을 닫을 때까지 복구를 보류한다. 저널 검사 누락과 실행 경로 도달은 소스로 확인했고, 특정 혼합 버전의 실제 저장 결과는 검증하지 않았다.
-- **근거** `Replace`는 파일 교체 전에 저널을 게시하고 EXE를 마지막에 교체한다. `MainWindow.Start`는 경로를 다시 읽고 실행 계획을 세우지만 설치 저널을 읽지 않는다. `StartSingleInstance`는 방치된 뮤텍스 획득을 허용하고 실행 중인 한글이 없으면 시작 콜백을 실행한다. 한편 `Apply`의 초기 `Recover(target)`는 설치 잠금 아래에서 실행되지만 한글 실행 여부를 검사하는 뮤텍스보다 앞에 있다.
-- **반증 확인** 배타 설치 잠금은 도우미 사이의 교체를 직렬화한다. 런처 창에서 한글을 여는 경로는 해당 설치 잠금을 사용하지 않는다. 세션 뮤텍스는 교체 도중 시작을 지연시키지만 도우미가 끝난 뒤 저널의 지속 상태를 검사하지 않는다. 사전·사후 smoke, 백업, 재시작 복구가 있어도 이미 열린 창의 호출 경로는 그대로 남는다.
-- **호출/영향 범위** CodeGraph에서 `MainWindow.Start → SaveHookLauncher.Launch → StartSingleInstance`와 `App.ApplyUpdate → UpdateInstaller → UpdateTransaction` 경로를 확인했다. 중단 후 시작 검사 누락을 직접 확인한 대상은 배포 WPF의 기존 창이다.
-- **권장 수정 방향** 설치 파일을 사용하는 실행 경계에서 저널 상태를 잠금 아래 확인하고, 교체·복구와 한글 시작이 같은 규약을 사용하도록 한다. 기존 GUI에서 복구나 재시작으로 이어질 방법을 제공하고 잠금 순서를 명시한다.
-- **필요한 회귀 테스트** 동일한 임시 설치의 첫 번째 업데이트를 프로파일러 파일 교체 후 커밋 전에 중단한다. 두 번째 창의 실행은 자식을 시작하기 전에 거부돼야 하고, 복구 뒤 기존 EXE·설정·DLL의 해시가 일치해야 한다. 커밋이 완료된 상태에는 정상 실행을 허용한다.
+- **문제** 교체는 런처 EXE를 마지막에 처리하고, 롤백은 저널을 역순으로 처리한다. EXE를 이전 버전으로 복원한 뒤 설정이나 DLL에서 실패하면, 현재 도우미는 새 EXE의 복사본인 상태로 남는다. 다음 시도는 같은 도우미와 이미 복원된 이전 EXE를 비교하는 단계에서 중단된다.
+- **발생 조건** 업데이트가 새 EXE를 배치한 뒤 커밋 전에 중단된다. 첫 복구에서는 EXE만 되돌린 후 백신·백업 도구 등이 잡고 있는 다른 파일 때문에 실패한다. 사용자가 잠금을 해소하고 기존 복구 창에서 [확인]을 누른다.
+- **영향** 재시도 안내가 제공하는 경로로는 런처 설치를 복구하거나 대기하던 문서를 열 수 없다. 저널과 백업은 남으며, 남은 잠금이 해소되고 복원된 EXE를 새로 실행할 수 있으면 다시 복구를 시작할 수 있다.
+- **근거** 임시 설치 폴더에서 EXE 및 설정 백업과 저널을 준비하고 설정 파일에 배타 핸들을 열었다. 첫 롤백은 EXE를 이전 내용으로 되돌리고 설정에서 실패했다. 잠금을 해제한 뒤 저널이 대기 상태이고 도우미 복사본과 복원된 EXE의 비교가 실패함을 확인했다. `Recover` 자체에 도달시키면 같은 백업으로 남은 설정을 복원했다.
+- **반증 확인** 설치 잠금은 작업 간 충돌을 막고, 저널과 백업은 롤백을 반복할 수 있게 하며, 복구 대기 검사는 GUI·바로가기의 설치 파일 사용을 막는다. 그러나 `RecoverAfterParentExit`는 저널이 남았을 때 매 시도마다 EXE 동일성 검사를 통과해야 한다. `App.ApplyUpdate`의 [확인] 반복은 새 도우미를 만들지 않는다.
+- **호출/영향 범위** 업데이트 중단 후 GUI 또는 `--open` → `LaunchRecoveryHelper → App.ApplyUpdate → RecoverAfterParentExit → Recover`. 런처 복구, 전달된 문서 인수 및 GUI 한글 시작에 영향을 준다.
+- **권장 수정 방향** 복구 작업의 설치 대상과 신뢰 근거를 시작 시 검증하고, 동일 작업의 진행 상태를 저널에 기록해 정상적으로 복원된 EXE 변경을 다음 시도에서 인정한다. 설치 경로와 도우미의 검증은 유지한다.
+- **필요한 회귀 테스트** 새 EXE 배치 직후 중단된 설치에서 설정 파일을 잠근다. EXE 복구 뒤 첫 실패를 확인하고 잠금을 풀어 같은 도우미에서 재시도한다. 모든 기존 해시가 복원되고 복구 대기가 해제되며 전달 문서가 한 번만 열린다. [복구 도우미](private/save-hook/core/UpdateInstaller.cs#L394) · [트랜잭션](private/save-hook/core/UpdateTransaction.cs#L122) · [재시도 UI](private/save-hook/gui/App.xaml.cs#L103)
 
-### [ISSUE-003] 자동 파일 연결 복구가 다른 런처의 ProgId까지 다시 쓴다
+### [ISSUE-002] 자동 재연동 후 OFF가 오래된 한글 열기 명령을 복원한다
 
-- **위치** `core/WindowsIntegration.cs`의 `FindHangulProgIds`(234행), `NeedsAssociationRepair`(379행), `CommandNeedsRepair`(391행), `RepairFileAssociation`(400행), `EnableAssociationCore`(420행).
+- **위치** `core/WindowsIntegration.cs`의 `RepairAssociationCommands`(408행), `EnableAssociationCore`(431행), `DisableAssociationCore`(547행).
 - **우선순위** Medium
 - **신뢰도** Confirmed
-- **문제** 자동 복구가 필요한 ProgId를 하나 찾으면 명시적 연동 켜기와 같은 쓰기 루틴을 호출한다. 이 루틴은 감싼 ProgId 전체를 순회하며 현재 런처 경로로 다시 기록한다.
-- **발생 조건** 이전에 연동을 켠 사용자의 기본 `.hwp`가 현재 런처를 가리키고, 다른 지원 형식의 ProgId 하나는 다른 위치의 런처를 가리킨다. 또 하나의 발견된 ProgId가 한컴 업데이트 뒤 풀렸거나 따옴표가 빠진 구형 명령이면 자동 복구가 시작된다.
-- **영향** 사용자가 따로 지정한 다른 런처 위치가 바뀐다. 이후 해당 형식은 예상과 다른 런처 버전으로 열리고, 현재 런처 위치를 이동하거나 제거하면 문서 열기가 실패할 수 있다.
-- **근거** `NeedsAssociationRepair`는 `Any(CommandNeedsRepair)`로 결론만 반환한다. `RepairFileAssociation`은 대상 목록을 전달하지 않고 `EnableAssociationCore`를 호출한다. 이 함수는 이미 다른 런처로 감싼 항목까지 포함하는 `FindHangulProgIds`의 결과를 순회하고 485행에서 각 HKCU 명령 기본값을 쓴다.
-- **반증 확인** 기본 `.hwp` 자체가 다른 위치를 가리키면 조기에 반환하며, 항목별 `CommandNeedsRepair`도 다른 위치를 제외한다. 기본 `.hwp`가 현재 위치이고 다른 항목이 복구를 시작시키면 이 보호는 전체 쓰기 작업에 전달되지 않는다. SID별 뮤텍스는 동시 쓰기를 제한한다. 테스트는 분류 함수에서 다른 위치를 유지하는지 확인하지만, 다중 ProgId 자동 복구의 최종 쓰기 범위는 검사하지 않는다.
-- **호출/영향 범위** CodeGraph에서 GUI `RefreshIntegrationStatus`와 문서 열기 `App.TryRepairAssociation`이 같은 복구 함수로 이어짐을 확인했다. 지원 형식의 HKCU 열기 명령에 영향을 준다.
-- **권장 수정 방향** 자동 복구에서는 잠금 안에서 변경 대상 ProgId와 예상 기존 명령을 정하고 그 항목만 갱신한다. 명시적으로 연동을 다시 켤 때의 동작은 자동 복구와 구분한다.
-- **필요한 회귀 테스트** 격리된 레지스트리에 정상 `.hwp`, 다른 위치로 연결된 `.hwpx`, 복구가 필요한 `.hwt` ProgId를 구성한다. 자동 복구 후 `.hwt`만 갱신되고 다른 두 명령은 원문 그대로여야 한다.
+- **문제** 이미 백업된 ProgId를 재연동할 때 현재 명령을 감싸면서 백업 값은 처음 등록 시점의 명령으로 유지한다. 이후 OFF는 그 오래된 값을 복원한다.
+- **발생 조건** 연동을 켠 뒤 한컴 업데이트나 재설치가 같은 ProgId의 HKCU 열기 명령을 새 설치 경로로 바꾼다. 런처 또는 바로가기에서 자동 복구가 실행된 후 사용자가 연동을 끈다.
+- **영향** 갱신된 열기 명령이 유실된다. 오래된 설치가 삭제된 경우 탐색기 더블클릭이 실패할 수 있으며, 남아 있으면 다른 버전이 열릴 수 있다.
+- **근거** 임시 HKCU 키에서 같은 ProgId를 구 경로로 등록한 뒤 새 경로로 갱신했다. 실제 `RepairAssociationCommands`가 해당 명령을 감쌌고, `DisableFileAssociation`은 새 경로 대신 구 경로를 복원했다.
+- **반증 확인** 사용자별 뮤텍스와 원자적 백업 기록은 런처끼리 쓰기가 엇갈리는 상황을 줄인다. 재연동 전에 다른 위치의 런처 래퍼를 제외하고, OFF는 현재 명령이 래퍼일 때만 복원한다. 이 경우 현재 값은 이 런처가 재연동한 래퍼이므로 소유권 검사를 통과하고, 기존 백업 항목 때문에 직전 열기 명령은 백업에 반영되지 않는다.
+- **호출/영향 범위** GUI `RefreshIntegrationStatus` 및 `App.TryRepairAssociation → RepairFileAssociation → RepairAssociationCommands → EnableAssociationCore`, 이후 GUI `AssocChanged → DisableFileAssociation → DisableAssociationCore`. 재연동된 ProgId를 사용하는 확장자에 영향을 준다.
+- **권장 수정 방향** 래퍼가 풀려 실제 한글 명령으로 갱신됐으면 새 래퍼를 쓰기 전에 해당 ProgId의 복원 값을 갱신한다. 기존 래퍼 형식만 고치는 경우에는 직전 원본 명령과 기본 매핑 소유권을 보존한다.
+- **필요한 회귀 테스트** 구 한글 명령 → 연동 ON → 같은 ProgId를 새 한글 명령으로 갱신 → 자동 재연동 → OFF에서 새 명령과 인수가 그대로 복원된다. 함께 등록한 다른 ProgId는 유지된다. [재연동](private/save-hook/core/WindowsIntegration.cs#L408) · [백업](private/save-hook/core/WindowsIntegration.cs#L463) · [해제](private/save-hook/core/WindowsIntegration.cs#L547)
+
+### [ISSUE-003] 직접 지정 경로가 사라지면 GUI와 바로가기의 동작이 갈린다
+
+- **위치** `gui/MainWindow.xaml.cs`의 `Scan`(151행), `ShowPlan`(201행), `Launch_Click`(237행), `Start`(534행), `UpdateButtons`(774행), `core/HwpInstallations.cs`의 `ResolveLaunchPath`(109행).
+- **우선순위** Medium
+- **신뢰도** Confirmed
+- **문제** GUI 탐색은 직접 지정 경로가 유효하지 않으면 다른 설치의 자동 선택 계획을 먼저 적용한다. 경고를 표시하고 반환할 때도 그 계획은 실행 가능하며, 직접 지정 설정은 계속 사라진 경로를 담고 있다.
+- **발생 조건** A를 직접 지정한 뒤 삭제·이동하거나 경로가 바뀌고, B가 자동 탐지된다. 런처를 열거나 [다시 찾기] 후 GUI 실행 버튼을 누른다.
+- **영향** GUI는 B를 열 수 있다. 동일 설정으로 바탕화면 바로가기나 탐색기에서 열면 경로 재지정 안내가 뜨고 중단된다. B가 저장 유지 미지원 빌드라면 GUI 버튼은 일반 모드로 표시되며, 그 상태에서 저장 형식은 B의 정책을 따른다.
+- **근거** `Scan`은 유효한 수동 계획이 없으면 자동 후보를 골라 `ShowPlan`에서 `_plan`과 경로 입력란을 갱신한 다음 경고를 표시한다. `RunOperation`이 끝나면 `UpdateButtons`가 그 계획으로 실행을 허용한다. `ResolveLaunchPath`는 같은 설정에서 예외를 반환한다. 기존 테스트의 수동 경로 누락 사례는 투명 실행의 코어 경로를 검증한다.
+- **반증 확인** GUI는 경고와 자동 선택 상태를 표시하고, `Start`는 현재 계획의 경로를 재검사한다. 그러나 현재 계획은 이미 B이며 저장된 직접 지정 경로와의 일치를 확인하지 않는다. [자동 선택]을 눌러 설정을 해제하는 분기와도 별개다.
+- **호출/영향 범위** GUI `Window_Loaded / Scan_Click → Scan → ShowPlan → Launch_Click → Start → SaveHookLauncher.Launch`와 `App_Startup --open → RunTransparentAsync → ResolveLaunchPath` 사이의 차이다.
+- **권장 수정 방향** 직접 지정한 경로가 사라지면 어떤 진입점에서도 실행을 중단하고, 후보 목록과 [자동 선택]으로 명시적인 재지정을 받는다. 해제 또는 재지정이 성공하면 화면 상태·저장값·실행 계획을 함께 갱신한다.
+- **필요한 회귀 테스트** 임시 A·B 설치 중 A를 지정한 뒤 A를 제거한다. 시작과 [다시 찾기] 모두 B를 제시하되 선택 전까지 GUI·바로가기에서 한글을 시작하지 않는다. B를 직접 선택하거나 [자동 선택]을 누르면 두 경로 모두 같은 B를 실행한다. [GUI 탐색](private/save-hook/gui/MainWindow.xaml.cs#L151) · [버튼 활성화](private/save-hook/gui/MainWindow.xaml.cs#L774) · [투명 실행 경로](private/save-hook/core/HwpInstallations.cs#L109)
 
 ## 5. Potential Functional Gaps
 
-| 상태 | 항목 | 근거와 영향 |
-| --- | --- | --- |
-| Confirmed Gap | 보존한 실행 로그가 상태 읽기 범위에서 빠질 수 있음 | `RejitLog.Prune`은 실행 중인 프로세스의 오래된 로그를 보존한다. `ReadRunning`은 수정 시각순 상위 200개만 읽는다. 프로세스 시작 뒤 생성된 더 최신 로그가 200개 이상 남으면 보존된 로그가 조회에서 빠져 해당 프로세스의 상태를 확인하지 못할 수 있다. 기존 테스트는 보존 및 파싱을 확인한다. [RejitStatus.cs](private/save-hook/core/RejitStatus.cs#L173) |
-| Likely Gap | COM 활성화 자체가 멈추거나 `Quit`가 실패하면 종료 상태가 불확실함 | 서버 기록은 `Activator.CreateInstance`가 반환한 뒤에만 가능하다. 또한 `Quit`의 COM 예외를 삼킨 뒤에도 도우미가 `ok`를 쓸 수 있고, 이 경우 부모의 추가 정리가 생략된다. 실제 한글에서 얼마나 자주 프로세스가 남는지는 확인하지 못했다. [HwpxExport.cs](private/save-hook/core/HwpxExport.cs#L245) |
-| Confirmed Gap | 정리 중 파일 잠금이 풀린 뒤에도 이름을 바꾼 업데이트 폴더가 남을 수 있음 | `Retire`는 작업 폴더를 먼저 원자적으로 격리해 기록 손상을 예방한다. 그 후 삭제가 실패하면 시작 정리는 고정 이름의 커밋 폴더만 찾으므로 이미 격리된 `-retired-*`의 재정리가 없다. 설치 롤백과 별개인 디스크 정리 문제다. [UpdateTransaction.cs](private/save-hook/core/UpdateTransaction.cs#L167) |
-| 추정 | 대형 파일·지연된 디스크에서 내보내기 취소 응답이 느릴 수 있음 | 도우미 응답의 Base64 문자열과 부모의 디코딩 결과가 메모리에 올라가며, 쓰기·형식 확인 내부에는 취소 확인 지점이 없다. 입력 크기별 메모리와 응답 시간은 측정하지 않았다. [HwpxExport.cs](private/save-hook/core/HwpxExport.cs#L192) |
+- **Confirmed Gap — 중단된 내보내기의 임시 데이터 정리.** 통상 오류와 취소는 부모의 `finally`가 작업 폴더를 정리한다. 부모가 강제 종료되면 워치독이 도우미 수명을 제한하지만 작업 폴더를 정리하지 않는다. 문서의 임시 복사본이나 게시 직전의 옆 폴더 임시 파일이 남을 수 있다. 내보내기 전용 임시 저장 위치, 작업 소유권 및 다음 실행 시 청소가 필요하다. [작업 폴더](private/save-hook/core/HwpxExport.cs#L113) · [게시](private/save-hook/core/HwpxExport.cs#L185)
+- **Confirmed Gap — 게시 매니페스트 버전의 단조 증가 검사.** 릴리스 작업은 태그와 프로젝트 버전 일치, 태그 커밋의 main 포함, 게시 작업 직렬화를 확인한다. 게시 직전 main의 기존 매니페스트 버전과 비교하는 단계가 없다. 이전 태그를 다시 게시하면 이미 최신 설치는 낮은 버전을 거부하지만, 오래된 설치가 다시 오래된 대상을 안내받을 수 있다. 실제 Actions 게시는 수행하지 않았다. [릴리스](.github/workflows/release.yml#L80) · [클라이언트 버전 검사](private/save-hook/core/UpdateManifest.cs#L85)
+- **Likely Gap — 오프라인·일시 네트워크 장애의 자동 복구.** 매니페스트 확인과 다운로드는 전체 제한 시간·취소·크기 제한을 갖추고 있으며 수동으로 다시 시도할 수 있다. 같은 요청에 대한 제한된 자동 재시도는 없다. 일시 오류에서만 후퇴 시간을 둔 재시도를 적용하고, 서명·크기·버전 오류는 즉시 종료하는 정책을 검토할 수 있다. [전송 경계](private/save-hook/core/UpdateInstaller.cs#L566)
+- **추정 — 오토메이션 COM 인스턴스의 소유권.** 도우미는 작업 직전 같은 세션에 한글이 있는지 확인한다. 확인 직후 외부에서 연 한글과 COM 서버의 인스턴스가 공유되는지는 등록된 한글 빌드에서 확인이 필요하다. 현재 도우미는 취소 시 자체 프로세스만 종료하며, 정상·예외 경로의 `Quit` 대상은 활성화한 COM 객체다. 실제 문서 유실로 분류할 증거는 없다. [도우미](private/save-hook/core/HwpxExport.cs#L27) · [COM 종료](private/save-hook/core/HwpxExport.cs#L219)
 
 ## 6. Documentation Mismatches
 
-- 설계 문서는 저장된 수동 경로가 유효하지 않으면 자동 검색한다고 설명한다. `--open`의 `ResolveLaunchPath`는 유효하지 않은 수동 경로에서 예외를 내고, 경로 재지정 또는 [자동 선택]을 안내한다. 진입점별 동작을 명시해야 한다. [설계](docs/superpowers/specs/2026-11-26-hwp-save-hook-design.md#L13) · [HwpInstallations.cs](private/save-hook/core/HwpInstallations.cs#L109)
-- 빌드 가이드는 다른 위치의 런처를 가리키는 연결을 자동 복구에서 제외한다고 설명한다. ISSUE-003 경로에서 다른 ProgId가 복구를 시작시키면 그 연결도 다시 쓴다. [빌드 가이드](docs/BUILD.md) · [WindowsIntegration.cs](private/save-hook/core/WindowsIntegration.cs#L379)
-- README와 수동 검증 체크리스트는 중단 시 내보내기용 한글도 종료된다고 설명한다. 실제 종료는 COM 활성화 후 프로세스를 식별하고 기록할 수 있는지와 종료 성공 여부에 달려 있다. [README.md](README.md) · [수동 검증 체크리스트](docs/MANUAL-VERIFICATION.md) · [HwpxExport.cs](private/save-hook/core/HwpxExport.cs#L115)
-- 네이티브 빌드 스크립트의 머리말은 CLR 헤더를 저장소에 동봉하지 않는다고 설명한다. 필요한 네 헤더는 현재 추적 파일이며 신규 빌드는 동봉본을 사용한다. [profiler/build.ps1](private/save-hook/profiler/build.ps1) · [헤더 안내](private/save-hook/profiler/inc/README.md)
+- README는 복구 후 문서 열기를 안내하고, 빌드 가이드는 복구 창의 [확인] 재시도를 설명한다. 일부 파일이 먼저 복원되면 기존 복구 도우미에서 그 흐름을 완료할 수 없는 조건이 있다(ISSUE-001). [README](README.md) · [빌드 가이드](docs/BUILD.md)
+- README는 연동을 끄면 저장한 이전 연결로 돌아간다고 안내하고, 빌드 가이드는 이후 다른 앱이 설정한 값을 보존한다고 설명한다. 변경된 한글 명령을 자동으로 다시 감싼 다음 OFF를 하면 재연동 직전 값을 잃을 수 있다는 설명이 빠져 있다(ISSUE-002). [README](README.md) · [빌드 가이드](docs/BUILD.md)
+- 빌드 가이드는 직접 지정 경로가 다음 GUI 실행·바로가기·더블클릭에 적용된다고 설명한다. 저장한 경로를 잃었을 때 GUI에서 자동 탐지 후보가 실행 가능해지지만 바로가기에서는 실행이 중단된다는 차이가 빠져 있다(ISSUE-003). [빌드 가이드](docs/BUILD.md)
 
 ## 7. Recommended Fix Plan
 
 ### Phase 1 — Immediate
 
-1. ISSUE-001의 강제 종료를 소유권 확인이 가능한 프로세스로 제한하고, 취소·시간 초과·작업 오류에서 같은 규칙을 사용한다.
-2. ISSUE-002의 설치 잠금과 세션별 시작 잠금 순서를 정한다. 실제 한글 실행 경계에 저널 검사를 추가하고 기존 창에서도 복구 안내로 이어지도록 한다.
+- ISSUE-001의 복구 재시도를 바로잡고, 같은 도우미에서 부분 실패 복구가 끝난 뒤 대기 문서가 열리는지 검증한다.
 
 ### Phase 2 — Stability
 
-1. ISSUE-003의 자동 복구를 대상 ProgId별로 적용하고, 다중 형식 및 다른 설치본 명령 보존을 검증한다.
-2. 로그 보존과 상태 조회가 같은 범위를 사용하게 하고, COM 종료 실패를 사용자에게 전달한다. 이미 격리된 업데이트 작업 폴더는 다시 정리할 수 있게 한다.
-3. 제품 동작과 일치하도록 수동 경로 오류, 자동 파일 연결 복구, 내보내기 취소의 조건을 문서에 반영한다.
+- ISSUE-002의 백업 갱신과 레지스트리 쓰기 순서를 검증한다. ISSUE-003의 직접 지정 경로 실패 정책을 GUI와 투명 실행에서 통일한다.
+- 내보내기 강제 종료 후 작업 파일 회수와 릴리스 매니페스트의 버전 검사에 회귀 검증을 추가한다.
 
 ### Phase 3 — Structural
 
-1. COM 호출·프로세스 조회·종료의 경계를 주입할 수 있게 만들어 실제 한글 없이 소유권 경쟁과 실패를 테스트한다.
-2. 업데이트의 교체·커밋·복구를 외부에서 중단할 수 있는 임시 설치 시험을 추가한다. WPF와 탐색기 진입점의 동작까지 같은 시나리오로 확인한다.
+- 업데이트 파일 트랜잭션부터 도우미 재실행까지 한 작업으로 테스트할 수 있도록, 작업 상태와 실패를 주입할 수 있는 경계를 만든다.
+- 파일 연결과 설치 경로의 상태를 임시 설정·레지스트리로 주입해 WPF 동작과 코어 결과가 일치하는지 검증한다. 실제 한글과 탐색기가 필요한 항목은 버전·플랫폼별 검증 기록에 남긴다.
 
 ## 8. Test Recommendations
 
-| 유형 | 입력·실행 조건 | 기대 결과 |
+| 유형 | 입력·조건 | 기대 결과 |
 | --- | --- | --- |
-| Unit | 관측된 신규 PID 하나에 COM 귀속 정보 없음, PID 재사용, 귀속이 확인된 프로세스 | 앞의 두 경우는 종료하지 않고, 마지막 경우에만 대응하는 프로세스에 종료 요청 |
-| Integration | 자동 복구에 정상 명령, 다른 디렉터리 런처 명령, 구형 또는 풀린 명령이 함께 존재 | 복구 대상만 바뀌고 나머지 두 명령과 별도 레지스트리 값은 유지 |
-| End-to-End | 검증 빌드에서 공백·한글이 포함된 경로의 표·이미지·각주 HWP를 열고 ON 상태로 저장. 이어 별도 HWPX를 HWP로 내보내기 | 원래 경로의 HWP 저장과 ReJIT 완료 상태를 확인하고, 새 HWP를 재개방해 본문·서식·개체를 비교. 원본 HWPX 해시는 유지 |
-| Concurrency | 같은 임시 설치에서 두 번째 런처가 열린 채 업데이트를 일부 교체 후 중단. 별도 시험에서 연속 더블클릭과 시작 요청을 겹치게 함 | 복구 전 두 번째 런처에서 한글 실행 차단, 복구 후 모든 파일이 이전 빌드와 일치. 중복 시작 시험에서는 기대한 한글 인스턴스 수와 문서 열기 결과 확인 |
-| Regression | COM 승인 대기 중 취소, 마지막 파일 이동 직전 목적지 생성, 실행 중 프로세스의 로그보다 최신인 로그 200개 이상 배치 | 귀속이 확인된 내보내기 서버만 정리. 기존 파일 및 원본의 해시 유지. 최신 로그가 많아도 해당 프로세스의 적용 여부 판독 |
-| Integration | 로컬 테스트 HTTPS에서 응답 중단·만료 매니페스트·해시 불일치·정상 서명, 교체 전후 smoke 실패를 각각 유도 | 취소와 제한 시간 구분. 검증 실패 시 설치 파일 변화 없음. 교체 뒤 smoke 실패 시 기존 설치 복구 및 원인 표시 |
-| Platform-specific | 물리 Windows x64에서 x86 대상 한글과 WPF x64를 실행. 한글·공백 경로, 표준 사용자, 쓰기 불가 설치 경로, 여러 설치 버전 사용 | 지원 빌드에서 HWP 저장과 실제 셸 인자 전달을 확인. 권한 부족은 수동 설치 안내. 호환 빌드는 명시적 동의 이후에만 저장 모드를 시도 |
+| Unit | 이전 버전·동일 버전·새 버전의 게시 후보, 수동 경로가 없거나 무효인 경우의 탐지 후보 | 이전 버전 게시 차단, 동일 버전 갱신 정책 적용, 새 버전 게시 허용. 무효 수동 경로에는 GUI와 투명 실행이 같은 차단 결과를 받음 |
+| Integration / Regression | EXE를 배치한 상태의 갱신 저널, 설정 파일 잠금으로 첫 복구 실패, 잠금 해제 후 동일 도우미 재시도 | 기존 해시 복원, 복구 저널 종료, 새로 추가된 파일만 제거, 요청한 문서 인수 유지(ISSUE-001) |
+| Integration / Regression | 임시 HKCU의 같은 ProgId에서 한글 경로와 추가 인수를 변경하고 재연동 후 OFF | 직전 명령 복원, 별개 ProgId와 이후 바뀐 기본 앱 보존(ISSUE-002) |
+| End-to-End | 직접 지정 A가 사라지고 자동 탐지 B가 남은 환경에서 GUI·바로가기 시작, 이어 B를 명시적으로 선택 | 동의 전 양쪽 중단, 선택 후 같은 B를 시작하고 일관된 저장 유지 상태를 표시(ISSUE-003) |
+| End-to-End | 지원 한글에서 새 문서와 기존 HWP를 Ctrl+S로 저장하고 명시적으로 HWPX도 저장. 별도 HWPX를 HWP로 내보냄 | HWP5·HWPX 각각 기대한 구조, ReJIT 요청·적용 구분, 내보낸 본문·표·이미지·각주 재열기 확인과 원본 해시 유지 |
+| Concurrency | 동일 설치에서 업데이트 복구·GUI 시작·`--open`을 동시에 요청. 내보내기 동안 기존 출력 또는 동일 경로의 새 파일 생성 | 복구 완료 전 한글 시작 차단, 완료 뒤 재시도 가능, 기존 출력 해시 유지, 게시 후 부분 파일 없음 |
+| Platform-specific | Windows x64 및 ARM64 에뮬레이션, 공백·한글 경로, 쓰기 제한 설치 경로와 다중 한글 설치 | WPF 및 x86 콜백 프로브 정상, 인수 경계 보존, 쓰기 제한에서는 수동 업데이트 안내, 설치·파일 연결·COM 사용 버전 판별 가능 |
+| Error resilience | 테스트 전송에서 응답 중단·취소·변조 ZIP, 테스트 내보내기에서 승인 대기 중 취소 및 부모 종료 | 오류와 취소 구분, 변조 패키지 미설치, 입력·기존 출력 해시 유지, 미완료 임시 파일은 다음 실행에서 정리 |
 
 ## 9. Final Assessment
 
-| 평가 항목 | 등급 | 근거 |
+| 항목 | 평가 | 근거 |
 | --- | --- | --- |
-| Functional Correctness | Needs Work | 지원 빌드 판정과 핵심 보조 경로는 자동 검증됐다. 자동 파일 연결 복구에는 쓰기 범위 오류가 있다. |
-| Runtime Stability | Needs Work | 프로세스 격리와 잠금이 있다. COM 소유권과 이미 열린 런처의 업데이트 중단 처리가 불완전하다. |
-| Data Integrity | High Risk | 내보내기 원본과 기존 목적지는 보호한다. 잘못된 프로세스 종료 시 저장 전 편집을 잃을 가능성이 있다. |
-| Error Resilience | Needs Work | 네트워크·변환 제한 시간과 업데이트 롤백을 갖췄다. 일부 종료 실패와 복구 대기 상태가 실제 진입점에 전달되지 않는다. |
-| Cross-platform Robustness | Acceptable | Windows 전용 범위가 명시돼 있다. ARM64 호스트에서 x64 GUI·CLI와 x86 로드 검사를 통과했다. 물리 x64와 실제 한글·셸 경로의 최신 검증은 남아 있다. |
-| Test Confidence | Acceptable | 204개 자체 검사, 새 x86 DLL 프로브, WPF smoke가 통과했다. 주요 이슈의 다중 프로세스·실제 셸·COM 경계를 직접 다루는 시험이 필요하다. |
+| Functional Correctness | Needs Work | 자동 판정과 공용 코어의 주요 회귀 테스트는 통과했다. 재연동 해제 및 직접 지정 경로에 사용자 흐름 차이가 있다. |
+| Runtime Stability | Needs Work | 프로세스·설치 잠금과 전송 제한 시간은 있으나 부분 롤백 이후 같은 도우미에서 복구가 막힌다. |
+| Data Integrity | Needs Work | 내보내기 결과의 비덮어쓰기와 업데이트 백업은 확인했다. 설치 파일과 HKCU 연결 상태가 일부 분기에서 기대와 어긋난다. |
+| Error Resilience | Needs Work | 취소·오류 처리와 백업이 마련돼 있지만 복구 재시도와 강제 종료 후 임시 파일 정리에 빈틈이 있다. |
+| Cross-platform Robustness | Acceptable | 지원 범위는 Windows다. 이번 ARM64 환경의 WPF·x86 프로브는 통과했다. 물리 x64와 실제 탐색기·COM 동작은 별도 검증이 필요하다. |
+| Test Confidence | Acceptable | 자체 테스트 213개, 격리된 결함 재현 두 건, WPF 시작 및 x86 DLL 검사를 완료했다. 실제 한글의 저장·내보내기와 배포 업데이트는 이번 실행에 포함하지 않았다. |
 
-실제로 먼저 수정할 문제는 다음 세 가지다.
+**실제로 먼저 수정할 문제 3개**
 
-1. **ISSUE-001** 내보내기 서버의 소유권을 확인할 수 있을 때만 해당 프로세스를 종료한다.
-2. **ISSUE-002** 이미 열린 런처에서도 한글을 시작하기 전에 설치 저널과 복구 상태를 확인한다.
-3. **ISSUE-003** 자동 파일 연결 복구에서 변경 요건이 맞는 ProgId만 갱신한다.
+1. ISSUE-001 — 부분 롤백 후 동일한 도우미에서 복구를 끝낼 수 있게 한다.
+2. ISSUE-002 — 자동 재연동 후 해제할 때 가장 최근의 한글 열기 명령을 복원한다.
+3. ISSUE-003 — 직접 지정한 한글이 사라졌을 때 GUI와 바로가기의 실행 조건을 맞춘다.
