@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.CSharp.RuntimeBinder;
 using HwpSaveHook.Launcher.Inspection;
+using HwpSaveHook.Launcher.Platform;
 using HwpSaveHook.Launcher.Update;
 
 namespace HwpSaveHook.Launcher.Execution;
