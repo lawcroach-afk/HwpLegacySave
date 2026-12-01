@@ -11,6 +11,11 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using HwpSaveHook.Launcher;
+using HwpSaveHook.Launcher.Discovery;
+using HwpSaveHook.Launcher.Execution;
+using HwpSaveHook.Launcher.Inspection;
+using HwpSaveHook.Launcher.Platform;
+using HwpSaveHook.Launcher.Update;
 using Microsoft.Win32;
 
 namespace HwpSaveHook.Gui;

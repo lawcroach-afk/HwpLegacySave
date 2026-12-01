@@ -7,8 +7,10 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.CSharp.RuntimeBinder;
+using HwpSaveHook.Launcher.Inspection;
+using HwpSaveHook.Launcher.Update;
 
-namespace HwpSaveHook.Launcher;
+namespace HwpSaveHook.Launcher.Execution;
 
 public sealed record HwpxExportResult(string? Version, string? CleanupWarning);
 

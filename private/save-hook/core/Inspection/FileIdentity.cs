@@ -5,8 +5,7 @@ using System.Runtime.InteropServices;
 using System.Security;
 using System.Security.Cryptography;
 using Microsoft.Win32.SafeHandles;
-
-namespace HwpSaveHook.Launcher;
+namespace HwpSaveHook.Launcher.Inspection;
 
 /// <summary>
 /// 경로 문자열이 달라도(8.3 짧은 이름, SUBST 드라이브, 정션) 같은 파일인지 확인한다.

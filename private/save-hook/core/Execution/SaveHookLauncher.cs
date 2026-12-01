@@ -7,8 +7,10 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using HwpSaveHook.Launcher.Discovery;
+using HwpSaveHook.Launcher.Inspection;
 
-namespace HwpSaveHook.Launcher;
+namespace HwpSaveHook.Launcher.Execution;
 
 /// <summary>
 /// HWP 저장 형식 유지를 위한 전용 런처.

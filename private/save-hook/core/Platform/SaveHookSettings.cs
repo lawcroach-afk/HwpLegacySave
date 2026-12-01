@@ -3,8 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Security;
-
-namespace HwpSaveHook.Launcher;
+namespace HwpSaveHook.Launcher.Platform;
 
 /// <summary>
 /// 런처 GUI와 투명 실행(--open) 모드가 공유하는 사용자별 설정 및 인자 파서.

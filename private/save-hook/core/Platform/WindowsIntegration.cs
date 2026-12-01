@@ -14,8 +14,7 @@ using System.Security.Principal;
 using System.Threading;
 using System.Text;
 using Microsoft.Win32;
-
-namespace HwpSaveHook.Launcher;
+namespace HwpSaveHook.Launcher.Platform;
 
 public enum IntegrationStatus
 {

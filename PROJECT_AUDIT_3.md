@@ -44,7 +44,7 @@ HwpLegacySave는 Windows의 한글 실행 파일을 찾고, 지원 대상의 저
 
 ### [ISSUE-001] 서명 성공한 매니페스트를 제품 업데이트가 거부할 수 있다
 
-- **위치** `launcher/Program.cs`의 `UpdateCommands.Sign`(467행), `core/UpdateManifest.cs`의 `Verify`(42행), 릴리스·갱신 워크플로.
+- **위치** `launcher/Program.cs`의 `UpdateCommands.Sign`(467행), `core/Update/UpdateManifest.cs`의 `Verify`(42행), 릴리스·갱신 워크플로.
 - **우선순위** High
 - **신뢰도** Confirmed
 - **문제** 서명기는 HTTPS 접두사만 검사하고 ZIP 바이트 길이와 제품 최대 크기를 비교하지 않는다. 가져온 개인키가 배포 제품에 고정된 공개키와 쌍을 이루는지도 확인하지 않는다. 클라이언트에는 모두 수락 조건이다.
@@ -54,7 +54,7 @@ HwpLegacySave는 Windows의 한글 실행 파일을 찾고, 지원 대상의 저
 - **반증 확인** 릴리스는 GUI 시작과 태그를 확인하고 갱신은 ZIP 해시를 대조한다. 이전 버전 게시 차단은 버전 순서를 비교한다. 기존 서명 테스트는 생성한 키에 해당하는 공개키로 정상 매니페스트를 확인한다. 어느 경로도 게시 직전 결과를 제품에 내장된 공개키로 확인하지 않는다.
 - **호출/영향 범위** 두 Actions 워크플로 → `LauncherCli.Run → UpdateCommands.Run → Sign`. 제품 측은 `UpdateInstaller.Check`와 교체 전 검증에서 `UpdateManifestVerifier.Verify`를 사용한다.
 - **권장 수정 방향** URL·크기 검증을 공용화하고, 두 게시 작업에서 결과를 해당 배포 제품의 공개키와 동일한 검증기로 검사한다. 검증 실패 시 릴리스 파일 또는 main 매니페스트가 바뀌기 전에 중단한다. 일반 개발용 키 생성은 유지한다.
-- **필요한 회귀 테스트** 빈 ZIP, 한도 초과 파일, `https://`, 제품 키와 다른 시험 키는 게시를 차단한다. 호환되는 시험 키와 정상 패키지는 생성·검증을 통과한다. 만료 연장에도 동일한 검증을 적용한다. [서명](private/save-hook/launcher/Program.cs#L467) · [검증](private/save-hook/core/UpdateManifest.cs#L42) · [릴리스](.github/workflows/release.yml#L49) · [갱신](.github/workflows/renew-manifest.yml#L55)
+- **필요한 회귀 테스트** 빈 ZIP, 한도 초과 파일, `https://`, 제품 키와 다른 시험 키는 게시를 차단한다. 호환되는 시험 키와 정상 패키지는 생성·검증을 통과한다. 만료 연장에도 동일한 검증을 적용한다. [서명](private/save-hook/launcher/Program.cs#L467) · [검증](private/save-hook/core/Update/UpdateManifest.cs#L42) · [릴리스](.github/workflows/release.yml#L49) · [갱신](.github/workflows/renew-manifest.yml#L55)
 
 ### [ISSUE-002] 일부 진입점이 파일 입출력을 응답 시간 제한 밖에서 수행한다
 
@@ -72,7 +72,7 @@ HwpLegacySave는 Windows의 한글 실행 파일을 찾고, 지원 대상의 저
 
 ### [ISSUE-003] 종료된 한글을 실행 성공으로 판정할 수 있다
 
-- **위치** `core/RejitStatus.cs`의 `WaitAsync`(208행), `gui/MainWindow.xaml.cs`의 `ObserveCompilation / ShowRejitStatus`(612행, 635행), `gui/App.xaml.cs`의 투명 실행, CLI `LauncherCli.Run`.
+- **위치** `core/Execution/RejitStatus.cs`의 `WaitAsync`(208행), `gui/MainWindow.xaml.cs`의 `ObserveCompilation / ShowRejitStatus`(612행, 635행), `gui/App.xaml.cs`의 투명 실행, CLI `LauncherCli.Run`.
 - **우선순위** Medium
 - **신뢰도** Confirmed
 - **문제** `WaitAsync`는 로그에서 `Applied`를 읽으면 `process.HasExited`를 확인하기 전에 반환한다. 현재 실행이 가능한 상태와 종료 전에 적용됐던 이력이 같은 값으로 전달된다.
@@ -82,11 +82,11 @@ HwpLegacySave는 Windows의 한글 실행 파일을 찾고, 지원 대상의 저
 - **반증 확인** PID·토큰과 IL 설치·컴파일 순서 검사는 과거 적용 로그의 의미를 확인한다. 현재 살아 있는지는 증명하지 않는다. `HangulProcesses.GetState`는 실행 중인 프로세스의 별도 경로이며, CLI와 투명 실행의 시작 성공 분기를 보완하지 않는다.
 - **호출/영향 범위** 네이티브 콜백 → 로그 → `WaitAsync` → 메인 창·CLI·투명 실행. 기존 창의 별도 상태 조회에는 같은 재현을 적용하지 않았다.
 - **권장 수정 방향** 종료가 관찰되면 실행 결과는 `ProcessExited`로 처리한다. 과거 ReJIT 적용 이력과 오류가 필요하면 진단 필드로 보존하고 투명 실행의 전달 확인은 유지한다.
-- **필요한 회귀 테스트** 적용 로그 직후 종료, 적용 후 생존, 적용 로그 없이 종료를 각각 검사한다. 기존 창에 정상 전달된 경우와 전달 증거 없이 종료된 경우도 나눠 결과와 경고를 확인한다. [관찰 루프](private/save-hook/core/RejitStatus.cs#L208) · [GUI 상태](private/save-hook/gui/MainWindow.xaml.cs#L635) · [투명 실행](private/save-hook/gui/App.xaml.cs#L226)
+- **필요한 회귀 테스트** 적용 로그 직후 종료, 적용 후 생존, 적용 로그 없이 종료를 각각 검사한다. 기존 창에 정상 전달된 경우와 전달 증거 없이 종료된 경우도 나눠 결과와 경고를 확인한다. [관찰 루프](private/save-hook/core/Execution/RejitStatus.cs#L208) · [GUI 상태](private/save-hook/gui/MainWindow.xaml.cs#L635) · [투명 실행](private/save-hook/gui/App.xaml.cs#L226)
 
 ## 5. Potential Functional Gaps
 
-- **Confirmed Gap — 형식 판정 기준이 도구마다 다르다.** ZIP의 `mimetype`에 UTF-8 BOM을 넣은 동일한 합성 파일을 C#은 `HwpxCandidate`, Python은 `zip_candidate`와 종료 코드 6으로 판정했다. C#은 BOM을 인식하는 `StreamReader`를 사용하고 Python은 바이트를 직접 비교한다. 양쪽에서 같은 판정 규칙과 샘플을 공유할 수 있다. 이 차이만으로 해당 파일의 한글 호환성은 판정하지 않았다. [C#](private/save-hook/core/SavedFileInspector.cs#L147) · [Python](tools/inspect_format.py#L30)
+- **Confirmed Gap — 형식 판정 기준이 도구마다 다르다.** ZIP의 `mimetype`에 UTF-8 BOM을 넣은 동일한 합성 파일을 C#은 `HwpxCandidate`, Python은 `zip_candidate`와 종료 코드 6으로 판정했다. C#은 BOM을 인식하는 `StreamReader`를 사용하고 Python은 바이트를 직접 비교한다. 양쪽에서 같은 판정 규칙과 샘플을 공유할 수 있다. 이 차이만으로 해당 파일의 한글 호환성은 판정하지 않았다. [C#](private/save-hook/core/Inspection/SavedFileInspector.cs#L147) · [Python](tools/inspect_format.py#L30)
 - **Likely Gap — 개발용 서명 키를 같은 경로에 동시에 만들 때의 배타성.** `update-keygen`은 `File.Exists` 후 일반 덮어쓰기 가능 쓰기를 한다. 동시 호출이 모두 존재 확인을 통과하면 출력이 충돌할 수 있다. 임시 경로의 반복 실행에서 기존 파일을 보호하는 순차 테스트는 통과했다. 동시 경합은 실행하지 않았다. [키 생성](private/save-hook/launcher/Program.cs#L455)
 
 ## 6. Documentation Mismatches

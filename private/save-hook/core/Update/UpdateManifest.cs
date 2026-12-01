@@ -4,8 +4,7 @@ using System.Globalization;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
-
-namespace HwpSaveHook.Launcher;
+namespace HwpSaveHook.Launcher.Update;
 
 /// <summary>서명 검증을 통과한 업데이트 정보.</summary>
 public sealed record UpdateManifest(Version Version, string ArtifactUrl, string Sha256, long Size, DateTimeOffset ExpiresAt)

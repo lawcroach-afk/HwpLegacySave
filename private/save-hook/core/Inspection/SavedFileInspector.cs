@@ -7,8 +7,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Security;
 using System.Text;
-
-namespace HwpSaveHook.Launcher;
+namespace HwpSaveHook.Launcher.Inspection;
 
 /// <summary>저장된 파일의 형식 판정 결과. 후보 수준이며 내용 fidelity는 검증하지 않는다.</summary>
 public enum SavedFileKind

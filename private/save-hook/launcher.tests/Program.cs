@@ -12,6 +12,11 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using HwpSaveHook.Launcher;
+using HwpSaveHook.Launcher.Discovery;
+using HwpSaveHook.Launcher.Execution;
+using HwpSaveHook.Launcher.Inspection;
+using HwpSaveHook.Launcher.Platform;
+using HwpSaveHook.Launcher.Update;
 
 // 외부 테스트 프레임워크 없이(오프라인) 런처 순수 로직을 검증하는 자체 테스트.
 // 통과 시 exit 0, 하나라도 실패하면 exit 1.

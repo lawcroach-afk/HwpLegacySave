@@ -11,8 +11,11 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32;
+using HwpSaveHook.Launcher.Execution;
+using HwpSaveHook.Launcher.Inspection;
+using HwpSaveHook.Launcher.Platform;
 
-namespace HwpSaveHook.Launcher;
+namespace HwpSaveHook.Launcher.Discovery;
 
 #if !NETFRAMEWORK
 [SupportedOSPlatform("windows")]

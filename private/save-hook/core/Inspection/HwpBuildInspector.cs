@@ -4,8 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
-
-namespace HwpSaveHook.Launcher;
+namespace HwpSaveHook.Launcher.Inspection;
 
 /// <summary>Hwp.exe의 실행 파일 구조 분류.</summary>
 public enum HwpBuildKind

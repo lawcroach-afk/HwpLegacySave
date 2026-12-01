@@ -14,6 +14,11 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using HwpSaveHook.Launcher;
+using HwpSaveHook.Launcher.Discovery;
+using HwpSaveHook.Launcher.Execution;
+using HwpSaveHook.Launcher.Inspection;
+using HwpSaveHook.Launcher.Platform;
+using HwpSaveHook.Launcher.Update;
 
 // HWP 저장 형식 유지 런처 CLI.
 // 사용법:

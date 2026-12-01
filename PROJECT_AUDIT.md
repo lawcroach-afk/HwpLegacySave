@@ -52,7 +52,7 @@ WPF는 .NET Framework 4.8 x64이며 공용 C# 소스를 EXE에 포함한다. CLI
 
 ### [ISSUE-001] 일부 롤백 후 기존 복구 도우미의 재시도가 막힌다
 
-- **위치** `core/UpdateTransaction.cs`의 `Replace`(64행)·`Recover`(122행), `core/UpdateInstaller.cs`의 `RecoverAfterParentExit`(394행), `gui/App.xaml.cs`의 `ApplyUpdate`(83행).
+- **위치** `core/Update/UpdateTransaction.cs`의 `Replace`(64행)·`Recover`(122행), `core/Update/UpdateInstaller.cs`의 `RecoverAfterParentExit`(394행), `gui/App.xaml.cs`의 `ApplyUpdate`(83행).
 - **우선순위** High
 - **신뢰도** Confirmed
 - **문제** 교체는 런처 EXE를 마지막에 처리하고, 롤백은 저널을 역순으로 처리한다. EXE를 이전 버전으로 복원한 뒤 설정이나 DLL에서 실패하면, 현재 도우미는 새 EXE의 복사본인 상태로 남는다. 다음 시도는 같은 도우미와 이미 복원된 이전 EXE를 비교하는 단계에서 중단된다.
@@ -62,11 +62,11 @@ WPF는 .NET Framework 4.8 x64이며 공용 C# 소스를 EXE에 포함한다. CLI
 - **반증 확인** 설치 잠금은 작업 간 충돌을 막고, 저널과 백업은 롤백을 반복할 수 있게 하며, 복구 대기 검사는 GUI·바로가기의 설치 파일 사용을 막는다. 그러나 `RecoverAfterParentExit`는 저널이 남았을 때 매 시도마다 EXE 동일성 검사를 통과해야 한다. `App.ApplyUpdate`의 [확인] 반복은 새 도우미를 만들지 않는다.
 - **호출/영향 범위** 업데이트 중단 후 GUI 또는 `--open` → `LaunchRecoveryHelper → App.ApplyUpdate → RecoverAfterParentExit → Recover`. 런처 복구, 전달된 문서 인수 및 GUI 한글 시작에 영향을 준다.
 - **권장 수정 방향** 복구 작업의 설치 대상과 신뢰 근거를 시작 시 검증하고, 동일 작업의 진행 상태를 저널에 기록해 정상적으로 복원된 EXE 변경을 다음 시도에서 인정한다. 설치 경로와 도우미의 검증은 유지한다.
-- **필요한 회귀 테스트** 새 EXE 배치 직후 중단된 설치에서 설정 파일을 잠근다. EXE 복구 뒤 첫 실패를 확인하고 잠금을 풀어 같은 도우미에서 재시도한다. 모든 기존 해시가 복원되고 복구 대기가 해제되며 전달 문서가 한 번만 열린다. [복구 도우미](private/save-hook/core/UpdateInstaller.cs#L394) · [트랜잭션](private/save-hook/core/UpdateTransaction.cs#L122) · [재시도 UI](private/save-hook/gui/App.xaml.cs#L103)
+- **필요한 회귀 테스트** 새 EXE 배치 직후 중단된 설치에서 설정 파일을 잠근다. EXE 복구 뒤 첫 실패를 확인하고 잠금을 풀어 같은 도우미에서 재시도한다. 모든 기존 해시가 복원되고 복구 대기가 해제되며 전달 문서가 한 번만 열린다. [복구 도우미](private/save-hook/core/Update/UpdateInstaller.cs#L394) · [트랜잭션](private/save-hook/core/Update/UpdateTransaction.cs#L122) · [재시도 UI](private/save-hook/gui/App.xaml.cs#L103)
 
 ### [ISSUE-002] 자동 재연동 후 OFF가 오래된 한글 열기 명령을 복원한다
 
-- **위치** `core/WindowsIntegration.cs`의 `RepairAssociationCommands`(408행), `EnableAssociationCore`(431행), `DisableAssociationCore`(547행).
+- **위치** `core/Platform/WindowsIntegration.cs`의 `RepairAssociationCommands`(408행), `EnableAssociationCore`(431행), `DisableAssociationCore`(547행).
 - **우선순위** Medium
 - **신뢰도** Confirmed
 - **문제** 이미 백업된 ProgId를 재연동할 때 현재 명령을 감싸면서 백업 값은 처음 등록 시점의 명령으로 유지한다. 이후 OFF는 그 오래된 값을 복원한다.
@@ -76,11 +76,11 @@ WPF는 .NET Framework 4.8 x64이며 공용 C# 소스를 EXE에 포함한다. CLI
 - **반증 확인** 사용자별 뮤텍스와 원자적 백업 기록은 런처끼리 쓰기가 엇갈리는 상황을 줄인다. 재연동 전에 다른 위치의 런처 래퍼를 제외하고, OFF는 현재 명령이 래퍼일 때만 복원한다. 이 경우 현재 값은 이 런처가 재연동한 래퍼이므로 소유권 검사를 통과하고, 기존 백업 항목 때문에 직전 열기 명령은 백업에 반영되지 않는다.
 - **호출/영향 범위** GUI `RefreshIntegrationStatus` 및 `App.TryRepairAssociation → RepairFileAssociation → RepairAssociationCommands → EnableAssociationCore`, 이후 GUI `AssocChanged → DisableFileAssociation → DisableAssociationCore`. 재연동된 ProgId를 사용하는 확장자에 영향을 준다.
 - **권장 수정 방향** 래퍼가 풀려 실제 한글 명령으로 갱신됐으면 새 래퍼를 쓰기 전에 해당 ProgId의 복원 값을 갱신한다. 기존 래퍼 형식만 고치는 경우에는 직전 원본 명령과 기본 매핑 소유권을 보존한다.
-- **필요한 회귀 테스트** 구 한글 명령 → 연동 ON → 같은 ProgId를 새 한글 명령으로 갱신 → 자동 재연동 → OFF에서 새 명령과 인수가 그대로 복원된다. 함께 등록한 다른 ProgId는 유지된다. [재연동](private/save-hook/core/WindowsIntegration.cs#L408) · [백업](private/save-hook/core/WindowsIntegration.cs#L463) · [해제](private/save-hook/core/WindowsIntegration.cs#L547)
+- **필요한 회귀 테스트** 구 한글 명령 → 연동 ON → 같은 ProgId를 새 한글 명령으로 갱신 → 자동 재연동 → OFF에서 새 명령과 인수가 그대로 복원된다. 함께 등록한 다른 ProgId는 유지된다. [재연동](private/save-hook/core/Platform/WindowsIntegration.cs#L408) · [백업](private/save-hook/core/Platform/WindowsIntegration.cs#L463) · [해제](private/save-hook/core/Platform/WindowsIntegration.cs#L547)
 
 ### [ISSUE-003] 직접 지정 경로가 사라지면 GUI와 바로가기의 동작이 갈린다
 
-- **위치** `gui/MainWindow.xaml.cs`의 `Scan`(151행), `ShowPlan`(201행), `Launch_Click`(237행), `Start`(534행), `UpdateButtons`(774행), `core/HwpInstallations.cs`의 `ResolveLaunchPath`(109행).
+- **위치** `gui/MainWindow.xaml.cs`의 `Scan`(151행), `ShowPlan`(201행), `Launch_Click`(237행), `Start`(534행), `UpdateButtons`(774행), `core/Discovery/HwpInstallations.cs`의 `ResolveLaunchPath`(109행).
 - **우선순위** Medium
 - **신뢰도** Confirmed
 - **문제** GUI 탐색은 직접 지정 경로가 유효하지 않으면 다른 설치의 자동 선택 계획을 먼저 적용한다. 경고를 표시하고 반환할 때도 그 계획은 실행 가능하며, 직접 지정 설정은 계속 사라진 경로를 담고 있다.
@@ -90,14 +90,14 @@ WPF는 .NET Framework 4.8 x64이며 공용 C# 소스를 EXE에 포함한다. CLI
 - **반증 확인** GUI는 경고와 자동 선택 상태를 표시하고, `Start`는 현재 계획의 경로를 재검사한다. 그러나 현재 계획은 이미 B이며 저장된 직접 지정 경로와의 일치를 확인하지 않는다. [자동 선택]을 눌러 설정을 해제하는 분기와도 별개다.
 - **호출/영향 범위** GUI `Window_Loaded / Scan_Click → Scan → ShowPlan → Launch_Click → Start → SaveHookLauncher.Launch`와 `App_Startup --open → RunTransparentAsync → ResolveLaunchPath` 사이의 차이다.
 - **권장 수정 방향** 직접 지정한 경로가 사라지면 어떤 진입점에서도 실행을 중단하고, 후보 목록과 [자동 선택]으로 명시적인 재지정을 받는다. 해제 또는 재지정이 성공하면 화면 상태·저장값·실행 계획을 함께 갱신한다.
-- **필요한 회귀 테스트** 임시 A·B 설치 중 A를 지정한 뒤 A를 제거한다. 시작과 [다시 찾기] 모두 B를 제시하되 선택 전까지 GUI·바로가기에서 한글을 시작하지 않는다. B를 직접 선택하거나 [자동 선택]을 누르면 두 경로 모두 같은 B를 실행한다. [GUI 탐색](private/save-hook/gui/MainWindow.xaml.cs#L151) · [버튼 활성화](private/save-hook/gui/MainWindow.xaml.cs#L774) · [투명 실행 경로](private/save-hook/core/HwpInstallations.cs#L109)
+- **필요한 회귀 테스트** 임시 A·B 설치 중 A를 지정한 뒤 A를 제거한다. 시작과 [다시 찾기] 모두 B를 제시하되 선택 전까지 GUI·바로가기에서 한글을 시작하지 않는다. B를 직접 선택하거나 [자동 선택]을 누르면 두 경로 모두 같은 B를 실행한다. [GUI 탐색](private/save-hook/gui/MainWindow.xaml.cs#L151) · [버튼 활성화](private/save-hook/gui/MainWindow.xaml.cs#L774) · [투명 실행 경로](private/save-hook/core/Discovery/HwpInstallations.cs#L109)
 
 ## 5. Potential Functional Gaps
 
-- **Confirmed Gap — 중단된 내보내기의 임시 데이터 정리.** 통상 오류와 취소는 부모의 `finally`가 작업 폴더를 정리한다. 부모가 강제 종료되면 워치독이 도우미 수명을 제한하지만 작업 폴더를 정리하지 않는다. 문서의 임시 복사본이나 게시 직전의 옆 폴더 임시 파일이 남을 수 있다. 내보내기 전용 임시 저장 위치, 작업 소유권 및 다음 실행 시 청소가 필요하다. [작업 폴더](private/save-hook/core/HwpxExport.cs#L113) · [게시](private/save-hook/core/HwpxExport.cs#L185)
-- **Confirmed Gap — 게시 매니페스트 버전의 단조 증가 검사.** 릴리스 작업은 태그와 프로젝트 버전 일치, 태그 커밋의 main 포함, 게시 작업 직렬화를 확인한다. 게시 직전 main의 기존 매니페스트 버전과 비교하는 단계가 없다. 이전 태그를 다시 게시하면 이미 최신 설치는 낮은 버전을 거부하지만, 오래된 설치가 다시 오래된 대상을 안내받을 수 있다. 실제 Actions 게시는 수행하지 않았다. [릴리스](.github/workflows/release.yml#L80) · [클라이언트 버전 검사](private/save-hook/core/UpdateManifest.cs#L85)
-- **Likely Gap — 오프라인·일시 네트워크 장애의 자동 복구.** 매니페스트 확인과 다운로드는 전체 제한 시간·취소·크기 제한을 갖추고 있으며 수동으로 다시 시도할 수 있다. 같은 요청에 대한 제한된 자동 재시도는 없다. 일시 오류에서만 후퇴 시간을 둔 재시도를 적용하고, 서명·크기·버전 오류는 즉시 종료하는 정책을 검토할 수 있다. [전송 경계](private/save-hook/core/UpdateInstaller.cs#L566)
-- **추정 — 오토메이션 COM 인스턴스의 소유권.** 도우미는 작업 직전 같은 세션에 한글이 있는지 확인한다. 확인 직후 외부에서 연 한글과 COM 서버의 인스턴스가 공유되는지는 등록된 한글 빌드에서 확인이 필요하다. 현재 도우미는 취소 시 자체 프로세스만 종료하며, 정상·예외 경로의 `Quit` 대상은 활성화한 COM 객체다. 실제 문서 유실로 분류할 증거는 없다. [도우미](private/save-hook/core/HwpxExport.cs#L27) · [COM 종료](private/save-hook/core/HwpxExport.cs#L219)
+- **Confirmed Gap — 중단된 내보내기의 임시 데이터 정리.** 통상 오류와 취소는 부모의 `finally`가 작업 폴더를 정리한다. 부모가 강제 종료되면 워치독이 도우미 수명을 제한하지만 작업 폴더를 정리하지 않는다. 문서의 임시 복사본이나 게시 직전의 옆 폴더 임시 파일이 남을 수 있다. 내보내기 전용 임시 저장 위치, 작업 소유권 및 다음 실행 시 청소가 필요하다. [작업 폴더](private/save-hook/core/Execution/HwpxExport.cs#L113) · [게시](private/save-hook/core/Execution/HwpxExport.cs#L185)
+- **Confirmed Gap — 게시 매니페스트 버전의 단조 증가 검사.** 릴리스 작업은 태그와 프로젝트 버전 일치, 태그 커밋의 main 포함, 게시 작업 직렬화를 확인한다. 게시 직전 main의 기존 매니페스트 버전과 비교하는 단계가 없다. 이전 태그를 다시 게시하면 이미 최신 설치는 낮은 버전을 거부하지만, 오래된 설치가 다시 오래된 대상을 안내받을 수 있다. 실제 Actions 게시는 수행하지 않았다. [릴리스](.github/workflows/release.yml#L80) · [클라이언트 버전 검사](private/save-hook/core/Update/UpdateManifest.cs#L85)
+- **Likely Gap — 오프라인·일시 네트워크 장애의 자동 복구.** 매니페스트 확인과 다운로드는 전체 제한 시간·취소·크기 제한을 갖추고 있으며 수동으로 다시 시도할 수 있다. 같은 요청에 대한 제한된 자동 재시도는 없다. 일시 오류에서만 후퇴 시간을 둔 재시도를 적용하고, 서명·크기·버전 오류는 즉시 종료하는 정책을 검토할 수 있다. [전송 경계](private/save-hook/core/Update/UpdateInstaller.cs#L566)
+- **추정 — 오토메이션 COM 인스턴스의 소유권.** 도우미는 작업 직전 같은 세션에 한글이 있는지 확인한다. 확인 직후 외부에서 연 한글과 COM 서버의 인스턴스가 공유되는지는 등록된 한글 빌드에서 확인이 필요하다. 현재 도우미는 취소 시 자체 프로세스만 종료하며, 정상·예외 경로의 `Quit` 대상은 활성화한 COM 객체다. 실제 문서 유실로 분류할 증거는 없다. [도우미](private/save-hook/core/Execution/HwpxExport.cs#L27) · [COM 종료](private/save-hook/core/Execution/HwpxExport.cs#L219)
 
 ## 6. Documentation Mismatches
 

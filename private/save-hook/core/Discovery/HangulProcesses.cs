@@ -6,8 +6,10 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security;
+using HwpSaveHook.Launcher.Execution;
+using HwpSaveHook.Launcher.Inspection;
 
-namespace HwpSaveHook.Launcher;
+namespace HwpSaveHook.Launcher.Discovery;
 
 /// <summary>같은 Windows 세션에서 실행 중인 한글 프로세스의 HWP 저장 모드 적용 상태.</summary>
 public enum RunningHangulState

@@ -7,8 +7,7 @@ using System.Linq;
 using System.ComponentModel;
 using System.Threading;
 using System.Threading.Tasks;
-
-namespace HwpSaveHook.Launcher;
+namespace HwpSaveHook.Launcher.Execution;
 
 public enum RejitStatus
 {

@@ -135,7 +135,7 @@ DoSaveDocument
 2. 일반 실행(OFF)으로 대조군을 먼저 확인합니다. [다른 이름으로 저장]에서 HWP를 골랐을 때 HWPX로 바뀌는지 봅니다. 바뀌지 않으면 그 빌드는 런처가 필요 없습니다.
 3. GUI에서 **검증되지 않은 한글 버전에도 시도**를 켜고 [검증 기록](superpowers/specs/2026-11-26-hwp-save-hook-rejit-handoff.md)의 시험을 반복합니다. 빈 문서, 서식 문서, 기존 HWP 편집 저장, 명시적 HWPX 저장, OFF 대조군입니다. `tools/inspect_format.py`로 결과 형식을 검사합니다.
 4. 통과하면 `inspect`의 `sha256`·`fileVersion`·`mvid`·`targetToken`을 같은 값으로 두 곳에 추가합니다.
-   - `private/save-hook/core/SaveHookLauncher.cs`의 `HwpBuildCatalog.Verified`
+   - `private/save-hook/core/Execution/SaveHookLauncher.cs`의 `HwpBuildCatalog.Verified`
    - `private/save-hook/profiler/Target.h`의 `VERIFIED_TARGETS`
 5. 검증 기록 문서에 시험 결과를 남깁니다.
 

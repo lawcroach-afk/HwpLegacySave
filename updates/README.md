@@ -18,7 +18,7 @@ expires_at=<UTC ISO-8601>
 ```
 
 - 개인키는 저장소에 두지 않습니다. GitHub 저장소 Secret `HWPSAVEHOOK_UPDATE_PRIVATE_KEY`에만 등록합니다.
-- 공개키는 `private/save-hook/core/UpdateInstaller.cs`의 `PublicKeyBase64`에 들어 있습니다. 키를 바꾸면 이전 버전 런처는 새 매니페스트를 받아들이지 않습니다. 그때는 수동 업데이트를 안내해야 합니다.
+- 공개키는 `private/save-hook/core/Update/UpdateInstaller.cs`의 `PublicKeyBase64`에 들어 있습니다. 키를 바꾸면 이전 버전 런처는 새 매니페스트를 받아들이지 않습니다. 그때는 수동 업데이트를 안내해야 합니다.
 - 서명하지 않은 임시 매니페스트를 커밋하지 마세요.
 - 릴리스 워크플로는 현재 main에 게시된 버전보다 낮은 매니페스트를 거부합니다. 같은 버전의 재게시는 허용합니다.
 - 릴리스와 만료 갱신은 게시 전에 `update-verify --version V --artifact ZIP --manifest FILE`을 실행합니다. 이 명령은 제품의 공개키로 서명과 만료를 확인하고, 게시 버전과 ZIP의 크기·해시를 대조합니다.

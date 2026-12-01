@@ -19,7 +19,7 @@ private/save-hook/dist/win-x64/
 
 배포할 때는 라이선스 파일 두 개를 함께 포함하세요. 파일의 상대 경로를 유지하세요. GUI는 PC에 설치된 .NET Framework 4.8 이상을 사용합니다. 게시 폴더에 .NET 런타임은 포함되지 않습니다.
 
-업데이터는 .NET Framework의 기본 어셈블리로 ZIP, 네트워크, 서명 검증을 처리합니다.
+GUI EXE는 공용 코어를 `HwpSaveHook.Core.dll`으로 참조합니다. 배포 폴더에는 EXE 옆에 이 DLL이 함께 들어갑니다. 업데이터는 .NET Framework의 기본 어셈블리로 ZIP, 네트워크, 서명 검증을 처리합니다.
 
 ## 릴리스와 업데이트
 
@@ -29,7 +29,7 @@ private/save-hook/dist/win-x64/
 2. `--smoke`를 확인한 뒤 `HwpSaveHook-win-x64.zip`을 만듭니다.
 3. `update-sign`으로 서명한 `latest.json`을 `update-verify`로 검사합니다. 제품에 내장된 공개키, 게시 버전 및 ZIP 크기·해시가 일치하면 릴리스에 첨부하고 main의 `updates/latest.json`에 커밋합니다.
 
-저장소 Secret `HWPSAVEHOOK_UPDATE_PRIVATE_KEY`가 필요합니다. 키는 한 번만 만듭니다. 출력된 공개키를 `core/UpdateInstaller.cs`의 `PublicKeyBase64`에 넣습니다.
+저장소 Secret `HWPSAVEHOOK_UPDATE_PRIVATE_KEY`가 필요합니다. 키는 한 번만 만듭니다. 출력된 공개키를 `core/Update/UpdateInstaller.cs`의 `PublicKeyBase64`에 넣습니다.
 
 ```powershell
 dotnet private/save-hook/launcher/bin/Release/net10.0-windows/win-x64/hwp-save-hook.dll update-keygen --private-key-out private/release-keys/update-private-key.txt
