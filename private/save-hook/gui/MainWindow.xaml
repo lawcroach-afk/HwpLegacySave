@@ -124,7 +124,7 @@
                                   AutomationProperties.Name="HWP 저장 유지" />
                     <StackPanel>
                         <TextBlock Text="HWP 저장 유지" FontWeight="Bold" />
-                        <TextBlock Text="바로가기나 문서 더블클릭 실행에도 이 설정이 적용됩니다." Foreground="{StaticResource Muted}"
+                        <TextBlock x:Name="ModeSettingStatus" Text="바로가기나 문서 더블클릭 실행에도 이 설정이 적용됩니다." Foreground="{StaticResource Muted}"
                                    Margin="0,3,0,0" TextWrapping="Wrap" />
                     </StackPanel>
                 </DockPanel>

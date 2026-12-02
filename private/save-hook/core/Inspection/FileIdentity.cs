@@ -41,7 +41,7 @@ internal static class FileIdentity
         }
     }
 
-    private static (uint Volume, ulong Index)? Identify(string path)
+    internal static (uint Volume, ulong Index)? Identify(string path)
     {
         try
         {

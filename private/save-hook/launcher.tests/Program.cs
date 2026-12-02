@@ -222,7 +222,14 @@ Check("hash: missing file -> null", SaveHookLauncher.TryHashFile(Path.Combine(Pa
         SaveHookSettings.TryWriteDetectedPath(hwp2018, dir);
         SaveHookSettings.WriteSelectedPath(nested, dir);
         Check("discovery: transparent launch prefers the explicit selection over the cache",
-            HwpInstallations.ResolveLaunchPath(default, dir) == (nested, false));
+            HwpInstallations.ResolveLaunchPath(default, dir) is { Discovered: false } manual && manual.Path == nested);
+        using (var lockedSelection = new FileStream(SaveHookSettings.GetSelectedPathFilePath(dir), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            bool blocked = false;
+            try { HwpInstallations.ResolveLaunchPath(default, dir, _ => [hwp2018, hwp2020]); }
+            catch (IOException) { blocked = true; }
+            Check("discovery: inaccessible manual settings prevent automatic fallback", blocked);
+        }
         File.Delete(nested);
         bool staleSelectionRejected = false;
         try { HwpInstallations.ResolveLaunchPath(default, dir); }
@@ -230,8 +237,26 @@ Check("hash: missing file -> null", SaveHookLauncher.TryHashFile(Path.Combine(Pa
         Check("discovery: transparent launch rejects a missing manual selection", staleSelectionRejected);
         Check("discovery: a broken shortcut is ignored", HwpInstallations.ResolveInput(link).Count == 0);
         SaveHookSettings.WriteSelectedPath(null, dir);
-        Check("discovery: automatic choice can use the detected path again",
-            HwpInstallations.ResolveLaunchPath(default, dir) == (hwp2018, false));
+        LaunchPathResolution multiple = HwpInstallations.ResolveLaunchPath(default, dir, _ => [hwp2018, hwp2020]);
+        Check("discovery: multiple installations require an explicit choice even with an old cache",
+            multiple.Path is null && multiple.Choices.SequenceEqual([hwp2018, hwp2020]));
+        Check("discovery: one installation opens before a choice is saved",
+            HwpInstallations.ResolveLaunchPath(default, dir, _ => [hwp2020]).Path == hwp2020);
+        SaveHookSettings.WriteAutomaticPath(dir);
+        Check("discovery: automatic choice clears old cache and selects from current candidates",
+            HwpInstallations.ResolveLaunchPath(default, dir, _ => [hwp2020, hwp2024]) is { Discovered: true } automatic &&
+            automatic.Path == hwp2020 && automatic.Choices.Count == 0);
+        SaveHookSettings.TryWriteDetectedPath(hwp2018, dir);
+        Check("discovery: explicit automatic choice permits use of the detected path cache",
+            HwpInstallations.ResolveLaunchPath(default, dir, _ => throw new InvalidOperationException()) is { Discovered: false } cached &&
+            cached.Path == hwp2018);
+        SaveHookSettings.WriteSelectedPath(hwp2024, dir);
+        Check("discovery: manual choice replaces explicit automatic mode",
+            !SaveHookSettings.ReadAutomaticPathEnabled(dir) &&
+            HwpInstallations.ResolveLaunchPath(default, dir, _ => [hwp2018]).Path == hwp2024);
+        File.WriteAllText(SaveHookSettings.GetSelectedPathFilePath(dir), "");
+        Check("discovery: a damaged selection cannot enable automatic fallback",
+            !Try(() => HwpInstallations.ResolveLaunchPath(default, dir, _ => [hwp2018])));
 
         File.WriteAllText(custom, "not an executable");
         Check("discovery: rejects a non-executable Hwp.exe", HwpInstallations.FindPreferred(custom) is null);
@@ -1000,6 +1025,15 @@ if (args is ["--cli", string dotnet, string cli])
         var locked = new FileStream(SaveHookSettings.GetModeFilePath(settingsDir), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
         _ = Task.Run(async () => { await Task.Delay(60); locked.Dispose(); });
         Check("settings: retries while another writer holds the file", SaveHookSettings.ReadHookEnabled(settingsDir));
+        using (var lockedMode = new FileStream(SaveHookSettings.GetModeFilePath(settingsDir), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            bool reported = false;
+            try { SaveHookSettings.ReadHookEnabled(settingsDir); }
+            catch (IOException) { reported = true; }
+            Check("settings: sustained sharing violation does not turn off HWP mode", reported);
+        }
+        File.WriteAllText(SaveHookSettings.GetModeFilePath(settingsDir), "corrupt");
+        Check("settings: corrupted mode is reported", !Try(() => SaveHookSettings.ReadHookEnabled(settingsDir)));
     }
     finally
     {
@@ -1156,6 +1190,24 @@ if (args is ["--cli", string dotnet, string cli])
             try { HwpxExport.PublishHwp(payload, canceledPath, cancelCopy.Token); }
             catch (OperationCanceledException) { canceled = true; }
             Check("export: cancellation while copying leaves no output or partial file",
+                canceled && !File.Exists(canceledPath) && Directory.GetFiles(dir, ".hwp-export-*.tmp").Length == 0);
+        }
+        string gate = Directory.CreateDirectory(Path.Combine(dir, "publish-gate-test")).FullName;
+        int winners = (await Task.WhenAll(Enumerable.Range(0, 12).Select(_ =>
+            Task.Run(() => HwpxExport.TryClaimPublishGate(gate))))).Count(won => won);
+        Check("export: cancellation and publication can claim the gate only once", winners == 1);
+        using (var payload = new MemoryStream(expectedHwp))
+        {
+            bool canceled = false;
+            try
+            {
+                HwpxExport.PublishHwp(payload, canceledPath, beforeMove: () =>
+                {
+                    if (!HwpxExport.TryClaimPublishGate(gate)) throw new OperationCanceledException();
+                });
+            }
+            catch (OperationCanceledException) { canceled = true; }
+            Check("export: a cancellation claim prevents a late final move and cleans the temporary file",
                 canceled && !File.Exists(canceledPath) && Directory.GetFiles(dir, ".hwp-export-*.tmp").Length == 0);
         }
         string appeared = Path.Combine(dir, "appeared.hwp");
@@ -1567,6 +1619,36 @@ if (args is ["--cli", string dotnet, string cli])
         UpdateTransaction.CleanupCommitted(install);
         Check("apply recovery retry: startup cleans leftover completed rollback files",
             !Directory.Exists(UpdateTransaction.WorkPath(install)));
+
+        SeedInstall();
+        string coreName = "HwpSaveHook.Core.dll";
+        string legacyCore = Path.Combine(install, coreName);
+        File.WriteAllText(Path.Combine(payload, coreName), "split dependency");
+        using (Process interrupted = StartSelf("--self-interrupt-update", payload, install))
+        {
+            if (!interrupted.WaitForExit(10_000))
+            {
+                interrupted.Kill();
+                interrupted.WaitForExit();
+            }
+            Check("apply recovery: split update published its dependency before interruption",
+                interrupted.ExitCode == 77 && File.Exists(legacyCore) && UpdateTransaction.HasPendingRecovery(install));
+        }
+        using (UpdateTransaction.Acquire(install))
+        {
+            bool rollbackInterrupted = false;
+            using (var exeLock = new FileStream(installedExe, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                try { UpdateTransaction.Recover(install); }
+                catch (System.ComponentModel.Win32Exception) { rollbackInterrupted = true; }
+            }
+            Check("apply recovery: failed EXE rollback leaves the split dependency available",
+                rollbackInterrupted && File.Exists(legacyCore) && File.ReadAllText(installedExe) == "new-exe");
+            Check("apply recovery: completed rollback removes the split dependency after restoring EXE",
+                UpdateTransaction.Recover(install) && !File.Exists(legacyCore) &&
+                File.ReadAllText(installedExe) == "old-exe" && !UpdateTransaction.HasPendingRecovery(install));
+        }
+        File.Delete(Path.Combine(payload, coreName));
         Check("apply recovery: the runtime guard permits launch after recovery",
             UpdateTransaction.UseRuntimeFiles(install, () => started = true) && started);
         Check("apply: launching holds the same installation lock used by replacement",

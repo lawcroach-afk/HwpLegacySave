@@ -35,6 +35,7 @@ public partial class App : Application
                     return;
                 }
                 _ = new MainWindow(smoke: true);
+                _ = new InstallationChoiceWindow(["Hwp 2022", "Hwp 2024"]);
                 Shutdown(0);
             }
             catch (Exception)
@@ -163,21 +164,38 @@ public partial class App : Application
             // 한컴 업데이트나 기본 앱 변경으로 풀린 한글 문서 연결을 다시 감싼다(연동을 켠 사용자만).
             await Task.Run(TryRepairAssociation);
 
-            var (plan, useHook, discovered) = await HwpInstallations.InspectWithTimeoutAsync(token =>
+            LaunchPlan? plan;
+            bool useHook;
+            while (true)
             {
-                var (hwpPath, fresh) = HwpInstallations.ResolveLaunchPath(token);
-                token.ThrowIfCancellationRequested();
-                if (hwpPath is null) return ((LaunchPlan?)null, false, fresh);
+                var launch = await HwpInstallations.InspectWithTimeoutAsync(token =>
+                {
+                    LaunchPathResolution path = HwpInstallations.ResolveLaunchPath(token);
+                    token.ThrowIfCancellationRequested();
+                    if (path.Path is null) return (Plan: (LaunchPlan?)null, UseHook: false, Path: path);
 
-                bool enabled = SaveHookSettings.ReadHookEnabled();
-                LaunchPlan result = SaveHookLauncher.CreatePlan(hwpPath, SaveHookLauncher.DefaultProfilerPath,
-                    SaveHookLauncher.ProfilerClsid, ClrKind.NetFramework, SaveHookLauncher.DefaultExpectedSha256,
-                    forceRunWithoutHook: !enabled, allowCompatible: SaveHookSettings.ReadCompatibleEnabled());
-                return (result, enabled, fresh);
-            }, TimeSpan.FromSeconds(15));
+                    bool enabled = SaveHookSettings.ReadHookEnabled();
+                    LaunchPlan resolved = SaveHookLauncher.CreatePlan(path.Path, SaveHookLauncher.DefaultProfilerPath,
+                        SaveHookLauncher.ProfilerClsid, ClrKind.NetFramework, SaveHookLauncher.DefaultExpectedSha256,
+                        forceRunWithoutHook: !enabled, allowCompatible: SaveHookSettings.ReadCompatibleEnabled());
+                    return (Plan: (LaunchPlan?)resolved, UseHook: enabled, Path: path);
+                }, TimeSpan.FromSeconds(15));
 
-            if (discovered)
-                await Task.Run(() => SaveHookSettings.TryWriteDetectedPath(plan?.HwpPath));
+                if (launch.Path.Choices.Count > 0)
+                {
+                    var choice = new InstallationChoiceWindow(launch.Path.Choices);
+                    if (choice.ShowDialog() != true) return 0;
+                    if (choice.SelectedPath is string selected) SaveHookSettings.WriteSelectedPath(selected);
+                    else SaveHookSettings.WriteAutomaticPath();
+                    continue;
+                }
+
+                plan = launch.Plan;
+                useHook = launch.UseHook;
+                if (launch.Path.Discovered && SaveHookSettings.ReadAutomaticPathEnabled())
+                    await Task.Run(() => SaveHookSettings.TryWriteDetectedPath(plan?.HwpPath));
+                break;
+            }
 
             if (plan is null)
             {

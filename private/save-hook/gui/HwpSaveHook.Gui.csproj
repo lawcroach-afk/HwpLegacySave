@@ -15,7 +15,9 @@
     <DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../core/HwpSaveHook.Core.csproj" />
+    <!-- Keep recovery available when a previous installation was interrupted. The GUI and
+         copied updater run from one managed binary, with the same sources as the CLI. -->
+    <Compile Include="../core/**/*.cs" Exclude="../core/bin/**;../core/obj/**" LinkBase="Core" />
   </ItemGroup>
   <!-- 업데이터용 .NET Framework 기본 어셈블리. 배포 폴더에 복사되지 않는다. -->
   <ItemGroup>

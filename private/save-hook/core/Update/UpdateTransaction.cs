@@ -149,8 +149,12 @@ internal static class UpdateTransaction
         bool rollback = File.Exists(journal) && !HasFinished(work);
         if (rollback)
         {
-            foreach (string relative in File.ReadAllLines(journal).Reverse()
-                         .OrderBy(file => string.Equals(file, UpdateInstaller.RequiredFiles[0], StringComparison.OrdinalIgnoreCase)))
+            // A legacy split launcher still needs a newly installed Core DLL until its EXE
+            // has been restored. Keep the DLL available if restoring the EXE fails or stops.
+            foreach (string relative in File.ReadAllLines(journal).Reverse().OrderBy(file =>
+                string.Equals(file, UpdateInstaller.RequiredFiles[0], StringComparison.OrdinalIgnoreCase) ? 1 :
+                string.Equals(file, "HwpSaveHook.Core.dll", StringComparison.OrdinalIgnoreCase) &&
+                !File.Exists(Path.Combine(work, "backup", "HwpSaveHook.Core.dll")) ? 2 : 0))
             {
                 string destination = Resolve(target, relative);
                 if (File.Exists(Path.Combine(work, "incoming", relative))) continue;

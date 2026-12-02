@@ -17,6 +17,8 @@ using HwpSaveHook.Launcher.Platform;
 
 namespace HwpSaveHook.Launcher.Discovery;
 
+internal sealed record LaunchPathResolution(string? Path, bool Discovered, IReadOnlyList<string> Choices);
+
 #if !NETFRAMEWORK
 [SupportedOSPlatform("windows")]
 #endif
@@ -115,34 +117,50 @@ public static class HwpInstallations
         }
     }
 
-    internal static (string? Path, bool Discovered) ResolveLaunchPath(CancellationToken cancellationToken,
-        string? settingsDirectory = null)
+    internal static LaunchPathResolution ResolveLaunchPath(CancellationToken cancellationToken,
+        string? settingsDirectory = null, Func<CancellationToken, IReadOnlyList<string>>? discover = null)
     {
         string? selected = SaveHookSettings.ReadSelectedPathRaw(settingsDirectory);
         if (selected is not null)
         {
             string path = TryValidateSavedPath(selected, cancellationToken) ??
                 throw new InvalidOperationException("지정한 한글 실행 파일을 찾을 수 없습니다. 런처에서 경로를 다시 지정하거나 [자동 선택]을 누르세요.");
-            return (path, false);
+            return new(path, false, []);
         }
 
-        string? cached = SaveHookSettings.ReadDetectedPathRaw(settingsDirectory);
-        if (cached is not null && TryValidateSavedPath(cached, cancellationToken) is string valid)
-            return (valid, false);
+        bool automatic = SaveHookSettings.ReadAutomaticPathEnabled(settingsDirectory);
+        if (automatic)
+        {
+            string? cached = SaveHookSettings.ReadDetectedPathRaw(settingsDirectory);
+            if (cached is not null && TryValidateSavedPath(cached, cancellationToken) is string valid)
+                return new(valid, false, []);
+        }
 
-        return (FindPreferred(cancellationToken: cancellationToken), true);
+        IReadOnlyList<string> paths = (discover ?? FindAll)(cancellationToken);
+        return RequiresPathChoice(paths, automatic)
+            ? new(null, false, paths)
+            : new(ChoosePreferred(paths, cancellationToken), true, []);
+    }
+
+    internal static bool RequiresPathChoice(IReadOnlyList<string> paths, bool automatic)
+    {
+        return paths.Count > 1 && !automatic;
     }
 
     /// <summary>이 PC에서 찾은 실행 가능한 Hwp.exe 전체(중복 제거, 탐지 순서).</summary>
     public static IReadOnlyList<string> FindAll(CancellationToken cancellationToken = default) =>
         ExecutablePaths(Discover(cancellationToken), cancellationToken).ToList();
 
-    private static IEnumerable<string> ExecutablePaths(IEnumerable<string> paths, CancellationToken cancellationToken) =>
-        paths.Distinct(PathComparer).Where(path =>
+    private static IEnumerable<string> ExecutablePaths(IEnumerable<string> paths, CancellationToken cancellationToken)
+    {
+        var identities = new HashSet<(uint Volume, ulong Index)>();
+        foreach (string path in paths.Distinct(PathComparer))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return IsExecutable(path);
-        });
+            if (IsExecutable(path) && (FileIdentity.Identify(path) is not { } identity || identities.Add(identity)))
+                yield return path;
+        }
+    }
 
     internal static string? ChooseCandidate(IEnumerable<string> candidates, string expectedSha256,
         CancellationToken cancellationToken = default)

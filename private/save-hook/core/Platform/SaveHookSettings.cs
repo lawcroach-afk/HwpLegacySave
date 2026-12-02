@@ -27,7 +27,12 @@ public static class SaveHookSettings
         string modeFile = GetModeFilePath(settingsDirectory);
         try
         {
-            return string.Equals(ReadSettingText(modeFile).Trim(), "on", StringComparison.Ordinal);
+            return ReadSettingText(modeFile).Trim() switch
+            {
+                "on" => true,
+                "off" => false,
+                _ => throw new InvalidDataException("HWP 저장 모드 설정이 올바르지 않습니다. 런처에서 스위치를 다시 설정하세요.")
+            };
         }
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
@@ -35,7 +40,7 @@ public static class SaveHookSettings
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException)
         {
-            return false;
+            throw new IOException("HWP 저장 모드 설정을 읽지 못했습니다. 잠시 후 다시 시도하거나 런처에서 스위치를 다시 설정하세요.", error);
         }
     }
 
@@ -83,8 +88,37 @@ public static class SaveHookSettings
     public static void WriteCompatibleEnabled(bool enabled, string? settingsDirectory = null) =>
         WriteSettingAtomic(GetCompatibleModeFilePath(settingsDirectory), enabled ? "on" : "off", settingsDirectory);
 
-    public static string? ReadSelectedPathRaw(string? settingsDirectory = null) =>
-        ReadPathFile(GetSelectedPathFilePath(settingsDirectory));
+    public static string? ReadSelectedPathRaw(string? settingsDirectory = null)
+    {
+        try
+        {
+            string path = ReadSettingText(GetSelectedPathFilePath(settingsDirectory)).Trim();
+            if (path.Length == 0)
+                throw new InvalidDataException("저장한 한글 경로가 비어 있습니다. 사용할 경로를 다시 지정하세요.");
+            return path;
+        }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return null;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException)
+        {
+            throw new IOException("저장한 한글 경로를 읽지 못했습니다. 잠시 후 다시 시도하거나 경로를 다시 지정하세요.", error);
+        }
+    }
+
+    private static string GetAutomaticPathFilePath(string? settingsDirectory) =>
+        Path.Combine(settingsDirectory ?? DefaultSettingsDirectory, "hwp-path-auto.txt");
+
+    public static bool ReadAutomaticPathEnabled(string? settingsDirectory = null) =>
+        string.Equals(ReadPathFile(GetAutomaticPathFilePath(settingsDirectory)), "on", StringComparison.Ordinal);
+
+    public static void WriteAutomaticPath(string? settingsDirectory = null)
+    {
+        WriteSettingAtomic(GetAutomaticPathFilePath(settingsDirectory), "on", settingsDirectory);
+        WriteSelectedPath(null, settingsDirectory);
+        TryWriteDetectedPath(null, settingsDirectory);
+    }
 
     /// <summary>
     /// 마지막으로 자동 탐지한 Hwp.exe 경로. 직접 지정(hwp-path.txt)과 구분한다.
@@ -131,10 +165,18 @@ public static class SaveHookSettings
         string selectedPathFile = GetSelectedPathFilePath(settingsDirectory);
         if (string.IsNullOrWhiteSpace(hwpPath))
         {
-            if (File.Exists(selectedPathFile)) File.Delete(selectedPathFile);
+            try { File.Delete(selectedPathFile); }
+            catch (DirectoryNotFoundException) { }
             return;
         }
         WriteSettingAtomic(selectedPathFile, hwpPath!, settingsDirectory);
+        TryDeleteAutomaticPreference(settingsDirectory);
+    }
+
+    private static void TryDeleteAutomaticPreference(string? settingsDirectory)
+    {
+        try { File.Delete(GetAutomaticPathFilePath(settingsDirectory)); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException) { }
     }
 
     /// <summary>

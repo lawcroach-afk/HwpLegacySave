@@ -23,6 +23,8 @@ public static class HwpxExport
     internal const string CleanupNotice = "내보내기용 한글의 종료 여부를 확인하지 못했습니다. 한글이 남아 있으면 열린 문서를 확인하고 직접 닫아 주세요.";
     private const string LeaseName = "lease";
     private const string DestinationName = "destination";
+    private const string PublishGateName = "publish-gate";
+    private const string PublishUncertain = "출력 파일 이름을 확정하던 중 중단되었습니다. 다시 시도하기 전에 대상 파일을 확인하세요.";
     private static string WorkRoot => Path.Combine(SaveHookSettings.DefaultSettingsDirectory, "exports");
 
     public static Task<HwpxExportResult> ExportAsync(string sourcePath, string destinationPath, ProcessStartInfo worker,
@@ -38,11 +40,11 @@ public static class HwpxExport
 
     private static int RunWorkerCore(string[] args)
     {
-        if (args.Length != 3) return 2;
+        if (args.Length != 4) return 2;
         string response = Path.GetFullPath(args[2]);
         string? directory = Path.GetDirectoryName(response);
         if (Path.GetFileName(response) != "response" || directory is null ||
-            !Guid.TryParseExact(Path.GetFileName(directory), "N", out _) ||
+            !Guid.TryParseExact(Path.GetFileName(directory), "N", out Guid job) ||
             !string.Equals(Path.GetDirectoryName(directory), WorkRoot, StringComparison.OrdinalIgnoreCase) ||
             IsReparsePoint(WorkRoot) || IsReparsePoint(directory) || IsReparsePoint(Path.Combine(directory, LeaseName)))
             return 2;
@@ -53,15 +55,29 @@ public static class HwpxExport
         string? version = null;
         string? message = null;
         string status;
+        bool automationMayRemain = false;
         try
         {
-            var result = SaveHookLauncher.StartSingleInstance(SaveHookLauncher.IsHangulRunningInSession,
-                () => ReadHwpData(args[1]));
+            string source = args[1];
+            string destination = args[3];
+            ValidatePaths(source, destination);
+            var result = SaveHookLauncher.StartSingleInstance(SaveHookLauncher.IsHangulRunningInSession, () =>
+            {
+                automationMayRemain = true;
+                return ReadHwpData(source);
+            });
+            automationMayRemain = false;
             version = result.Value.Version;
             message = result.CleanupWarning;
-            using (var payload = new FileStream(Path.Combine(directory, "document"), FileMode.CreateNew,
-                       FileAccess.Write, FileShare.None))
+            string document = Path.Combine(directory, "document");
+            using (var payload = new FileStream(document, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 DecodeHwp(result.Value.Data, payload);
+            File.WriteAllText(Path.Combine(directory, DestinationName), Path.GetDirectoryName(destination)!);
+            using (var payload = File.OpenRead(document))
+                PublishHwp(payload, destination, job: job, beforeMove: () =>
+                {
+                    if (!TryClaimPublishGate(directory)) throw new OperationCanceledException();
+                });
             status = "ok";
         }
         catch (HangulAlreadyRunningException error)
@@ -69,21 +85,38 @@ public static class HwpxExport
             status = "busy";
             message = error.Message;
         }
+        catch (OperationCanceledException)
+        {
+            // The parent already claimed cancellation. Leave its cancellation or timeout
+            // result intact instead of replacing it with a worker error response.
+            return 1;
+        }
+        catch (InvalidDataException error)
+        {
+            status = "invalid-data";
+            message = message is null ? error.Message : $"{error.Message} {message}";
+        }
         catch (Exception error)
         {
             status = "error";
-            message = $"{error.Message} {CleanupNotice}";
+            string? cleanup = automationMayRemain ? CleanupNotice : message;
+            message = cleanup is null ? error.Message : $"{error.Message} {cleanup}";
         }
 
-        using var file = new FileStream(response, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-        using var writer = new BinaryWriter(file);
-        writer.Write(status);
-        writer.Write(version ?? "");
-        writer.Write(message ?? "");
+        string pending = response + ".tmp";
+        using (var file = new FileStream(pending, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        using (var writer = new BinaryWriter(file))
+        {
+            writer.Write(status);
+            writer.Write(version ?? "");
+            writer.Write(message ?? "");
+        }
+        File.Move(pending, response);
         return 0;
     }
 
-    internal static void WaitForWorker(Process process, CancellationToken cancellationToken, TimeSpan timeout)
+    internal static void WaitForWorker(Process process, CancellationToken cancellationToken, TimeSpan timeout,
+        Action? beforeStop = null)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(timeout);
@@ -91,10 +124,10 @@ public static class HwpxExport
         {
             while (!process.WaitForExit(100))
                 deadline.Token.ThrowIfCancellationRequested();
-            deadline.Token.ThrowIfCancellationRequested();
         }
         catch (OperationCanceledException)
         {
+            beforeStop?.Invoke();
             try { if (!process.HasExited) process.Kill(); }
             catch (Exception error) when (error is InvalidOperationException or Win32Exception) { }
             process.WaitForExit(2000);
@@ -105,12 +138,8 @@ public static class HwpxExport
         }
     }
 
-    private static HwpxExportResult Export(string sourcePath, string destinationPath, ProcessStartInfo start,
-        CancellationToken cancellationToken)
+    private static void ValidatePaths(string source, string destination)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        string source = Path.GetFullPath(sourcePath);
-        string destination = Path.GetFullPath(destinationPath);
         SavedFileCheck input = SavedFileInspector.Inspect(source);
         if (input.Kind != SavedFileKind.HwpxCandidate)
             throw new InvalidDataException(input.Note);
@@ -122,47 +151,101 @@ public static class HwpxExport
         string directory = Path.GetDirectoryName(destination)!;
         if (!Directory.Exists(directory))
             throw new DirectoryNotFoundException("내보낼 폴더를 찾을 수 없습니다.");
+    }
+
+    private static HwpxExportResult Export(string sourcePath, string destinationPath, ProcessStartInfo start,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        string source = Path.GetFullPath(sourcePath);
+        string destination = Path.GetFullPath(destinationPath);
+        if (!string.Equals(Path.GetExtension(destination), ".hwp", StringComparison.OrdinalIgnoreCase) ||
+            Path.GetDirectoryName(destination) is null)
+            throw new ArgumentException("내보낼 파일의 확장자는 .hwp여야 합니다.");
 
         Guid job = Guid.NewGuid();
         string work = Path.Combine(WorkRoot, job.ToString("N"));
         Directory.CreateDirectory(work);
+        bool cleanLocalWork = true;
         try
         {
             using (File.Create(Path.Combine(work, LeaseName))) { }
             using var lease = OpenWorkLease(work);
-            File.WriteAllText(Path.Combine(work, DestinationName), directory);
             string response = Path.Combine(work, "response");
 #if NETFRAMEWORK
-            start.Arguments = "--export-worker " + UpdateInstaller.QuoteArgument(source) + " " + UpdateInstaller.QuoteArgument(response);
+            start.Arguments = "--export-worker " + UpdateInstaller.QuoteArgument(source) + " " +
+                UpdateInstaller.QuoteArgument(response) + " " + UpdateInstaller.QuoteArgument(destination);
 #else
             start.ArgumentList.Add("--export-worker");
             start.ArgumentList.Add(source);
             start.ArgumentList.Add(response);
+            start.ArgumentList.Add(destination);
 #endif
             start.UseShellExecute = false;
             start.CreateNoWindow = true;
             cancellationToken.ThrowIfCancellationRequested();
             using Process process = Process.Start(start)
                 ?? throw new InvalidOperationException("한글 내보내기 도우미를 시작하지 못했습니다.");
-            WaitForWorker(process, cancellationToken, TimeSpan.FromMinutes(2));
-            if (process.ExitCode != 0 || !File.Exists(response))
-                throw new InvalidOperationException($"한글 내보내기 도우미가 결과 없이 종료됐습니다. {CleanupNotice}");
+            cleanLocalWork = false;
+            bool mayHavePublished = false;
+            try
+            {
+                WaitForWorker(process, cancellationToken, TimeSpan.FromMinutes(2), () =>
+                {
+                    try { mayHavePublished = !TryClaimPublishGate(work); }
+                    catch (Exception error) when (IsCleanupFailure(error)) { mayHavePublished = true; }
+                });
+            }
+            catch (Exception error) when (error is HwpxExportCanceledException or IOException)
+            {
+                if (!File.Exists(response))
+                {
+                    if (!mayHavePublished) throw;
+                    if (error is HwpxExportCanceledException)
+                        throw new HwpxExportCanceledException($"{PublishUncertain} {CleanupNotice}", cancellationToken);
+                    throw new IOException($"{error.Message} {PublishUncertain}", error);
+                }
+                // The complete local response wins if it was committed before the worker stopped.
+            }
+            if (!File.Exists(response))
+            {
+                string notice = File.Exists(Path.Combine(work, PublishGateName)) ? $" {PublishUncertain}" : "";
+                throw new InvalidOperationException($"한글 내보내기 도우미가 결과 없이 종료됐습니다. {CleanupNotice}{notice}");
+            }
 
             using var reader = new BinaryReader(File.OpenRead(response));
             string status = reader.ReadString();
             string version = reader.ReadString();
             string message = reader.ReadString();
+            cleanLocalWork = status == "ok" || !File.Exists(Path.Combine(work, DestinationName));
             if (status == "busy") throw new HangulAlreadyRunningException(message);
+            if (status == "invalid-data") throw new InvalidDataException(message);
             if (status != "ok") throw new InvalidOperationException(message);
-            using var payload = File.OpenRead(Path.Combine(work, "document"));
-            PublishHwp(payload, destination, cancellationToken, job);
             return new HwpxExportResult(string.IsNullOrWhiteSpace(version) ? null : version,
                 string.IsNullOrEmpty(message) ? null : message);
         }
         finally
         {
-            try { CleanupWork(work, job); }
-            catch (Exception error) when (IsCleanupFailure(error)) { }
+            // On cancellation the worker may have left temporary output on a blocked share.
+            // The abandoned-job sweep retries it outside this request.
+            if (cleanLocalWork)
+            {
+                try { CleanupWork(work, job, cleanupOutput: false); }
+                catch (Exception error) when (IsCleanupFailure(error)) { }
+            }
+        }
+    }
+
+    internal static bool TryClaimPublishGate(string work)
+    {
+        try
+        {
+            using var gate = new FileStream(Path.Combine(work, PublishGateName), FileMode.CreateNew, FileAccess.Write);
+            return true;
+        }
+        catch (IOException error) when ((error.HResult & 0xffff) is 80 or 183)
+        {
+            return false;
         }
     }
 
@@ -193,7 +276,7 @@ public static class HwpxExport
         catch (Exception error) when (IsCleanupFailure(error)) { }
     }
 
-    private static void CleanupWork(string work, Guid job)
+    private static void CleanupWork(string work, Guid job, bool cleanupOutput = true)
     {
         if (IsReparsePoint(work)) return;
         string leasePath = Path.Combine(work, LeaseName);
@@ -202,7 +285,7 @@ public static class HwpxExport
             if (IsReparsePoint(leasePath)) return;
             using var lease = new FileStream(leasePath, FileMode.Open, FileAccess.Read, FileShare.Delete);
             string marker = Path.Combine(work, DestinationName);
-            if (File.Exists(marker) && !IsReparsePoint(marker))
+            if (cleanupOutput && File.Exists(marker) && !IsReparsePoint(marker))
             {
                 string directory = File.ReadAllText(marker);
                 if (IsCanonicalDirectory(directory))
@@ -210,6 +293,8 @@ public static class HwpxExport
             }
             File.Delete(Path.Combine(work, "document"));
             File.Delete(Path.Combine(work, "response"));
+            File.Delete(Path.Combine(work, "response.tmp"));
+            File.Delete(Path.Combine(work, PublishGateName));
             File.Delete(marker);
             File.Delete(leasePath);
         }
@@ -265,11 +350,12 @@ public static class HwpxExport
     }
 
     internal static void PublishHwp(Stream payload, string destination, CancellationToken cancellationToken = default,
-        Guid? job = null)
+        Guid? job = null, Action? beforeMove = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         string temporary = TemporaryOutput(Path.GetDirectoryName(destination)!, job ?? Guid.NewGuid());
         var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        bool moved = false;
         try
         {
             using (output)
@@ -290,12 +376,17 @@ public static class HwpxExport
 
             // 같은 폴더에서 이름을 바꾼다. 변환 도중 같은 이름이 생겨도 덮어쓰지 않는다.
             cancellationToken.ThrowIfCancellationRequested();
+            beforeMove?.Invoke();
             File.Move(temporary, destination);
+            moved = true;
         }
         finally
         {
-            try { File.Delete(temporary); }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+            if (!moved)
+            {
+                try { File.Delete(temporary); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+            }
         }
     }
 

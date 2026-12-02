@@ -24,6 +24,12 @@ if ($LASTEXITCODE -ne 0) { throw "The x86 profiler build failed ($LASTEXITCODE).
 $gui = Join-Path $saveHook 'gui/HwpSaveHook.Gui.csproj'
 & $dotnet publish $gui -c Release -p:DebugType=None -o $output @restoreArgs
 if ($LASTEXITCODE -ne 0) { throw "The GUI publish failed ($LASTEXITCODE)." }
+# Remove a dependency left in this generated output by a previous split build.
+$legacyCore = Join-Path $output 'HwpSaveHook.Core.dll'
+if (Test-Path -LiteralPath $legacyCore -PathType Leaf) {
+    Remove-Item -LiteralPath $legacyCore
+}
+
 
 $nativeOutput = Join-Path $output 'profiler'
 New-Item -ItemType Directory -Force -Path $nativeOutput | Out-Null
@@ -34,6 +40,17 @@ if ($LASTEXITCODE -ne 0) { throw "The packaged x86 profiler probe failed ($LASTE
 
 foreach ($notice in 'LICENSE', 'THIRD-PARTY-NOTICES.md') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $notice) -Destination $output
+}
+
+$guiSmoke = Start-Process -FilePath (Join-Path $output 'HwpSaveHook.exe') -ArgumentList '--smoke' -WorkingDirectory $output -WindowStyle Hidden -PassThru
+try {
+    if (-not $guiSmoke.WaitForExit(30000)) {
+        $guiSmoke.Kill()
+        throw "The GUI startup check timed out."
+    }
+    if ($guiSmoke.ExitCode -ne 0) { throw "The GUI startup check failed ($($guiSmoke.ExitCode))." }
+} finally {
+    $guiSmoke.Dispose()
 }
 
 $cli = Join-Path $saveHook 'launcher/HwpSaveHook.Launcher.csproj'

@@ -208,17 +208,6 @@ public static class UpdateInstaller
     /// 헬퍼 exe와 같은 폴더에서 실행해야 하는 관리 어셈블리를 복사한다.
     /// GUI가 Core를 별도 DLL로 참조하므로 헬퍼 폴더에도 함께 둔다.
     /// </summary>
-    private static void CopyHelperRuntimeFiles(string launcherExecutable, string helperDirectory)
-    {
-        string? sourceDirectory = Path.GetDirectoryName(Path.GetFullPath(launcherExecutable));
-        if (sourceDirectory is null) return;
-        foreach (string runtimeFile in new[] { "HwpSaveHook.Core.dll" })
-        {
-            string source = Path.Combine(sourceDirectory, runtimeFile);
-            if (File.Exists(source)) File.Copy(source, Path.Combine(helperDirectory, runtimeFile));
-        }
-    }
-
     /// <summary>
     /// 현재 런처를 임시 폴더로 복사해 헬퍼로 실행한다. 호출자는 바로 종료해야 한다.
     /// </summary>
@@ -237,7 +226,6 @@ public static class UpdateInstaller
         File.Copy(launcherExecutable, helper);
         string config = launcherExecutable + ".config";
         if (File.Exists(config)) File.Copy(config, helper + ".config");
-        CopyHelperRuntimeFiles(launcherExecutable, helperDir);
 
         using Process current = Process.GetCurrentProcess();
         var arguments = new List<string>
@@ -412,7 +400,6 @@ public static class UpdateInstaller
         string helper = Path.Combine(work, RequiredFiles[0]);
         File.Copy(launcher, helper);
         File.Copy(launcher + ".config", helper + ".config");
-        CopyHelperRuntimeFiles(launcher, work);
         using Process current = Process.GetCurrentProcess();
         string arguments = string.Join(" ", new[]
         {

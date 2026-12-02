@@ -35,6 +35,7 @@ public partial class MainWindow : Window
 
     private readonly CancellationTokenSource _shutdown = new();
     private bool _checkingUpdate;
+    private bool _modeAvailable;
     private CancellationTokenSource? _cancellableOperation;
     private bool _closeAfterOperation;
 
@@ -93,10 +94,11 @@ public partial class MainWindow : Window
         await SelectPath(HwpPath.Text);
     }
 
-    private async void InstallationChoices_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void InstallationChoices_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (!_busy && InstallationChoices.SelectedItem is string path)
-            await SelectPath(path);
+        if (_busy || InstallationChoices.SelectedItem is not string path) return;
+        HwpPath.Text = path;
+        ActivityStatus.Text = "[적용]을 누르면 이 경로를 저장합니다.";
     }
 
     private async void Browse_Click(object sender, RoutedEventArgs e)
@@ -142,7 +144,7 @@ public partial class MainWindow : Window
                 HwpPath.Text = matches.Count > 1 ? input : _plan?.HwpPath ?? input;
                 ActivityStatus.Text = matches.Count == 0
                     ? "지정한 위치에서 실행 가능한 Hwp.exe를 찾지 못했습니다."
-                    : "이 위치에 한글이 여러 개 있습니다. 목록에서 사용할 실행 파일을 고르세요.";
+                    : "이 위치에 한글이 여러 개 있습니다. 목록에서 사용할 경로를 고르고 [적용]을 누르세요.";
                 return;
             }
 
@@ -159,7 +161,15 @@ public partial class MainWindow : Window
         await RunOperation(async () =>
         {
             ActivityStatus.Text = "설치된 한글을 탐색하는 중입니다.";
-            string? stored = useAutomatic ? null : SaveHookSettings.ReadSelectedPathRaw();
+            string? stored;
+            try { stored = useAutomatic ? null : SaveHookSettings.ReadSelectedPathRaw(); }
+            catch (Exception error) when (error is IOException or InvalidDataException)
+            {
+                ShowPlan(null, manual: false);
+                BuildStatus.Text = error.Message;
+                throw;
+            }
+            bool automatic = useAutomatic || SaveHookSettings.ReadAutomaticPathEnabled();
             LaunchPlan? manual = null;
             try
             {
@@ -181,17 +191,14 @@ public partial class MainWindow : Window
             if (manual is not null) ShowPlan(manual, manual: true);
             bool missingManual = stored is not null && manual is null;
 
-            var (paths, plan) = await HwpInstallations.InspectWithTimeoutAsync(token =>
+            var (paths, plan, needsChoice) = await HwpInstallations.InspectWithTimeoutAsync(token =>
             {
                 var found = HwpInstallations.FindAll(token);
-                string? automatic = stored is null
-                    ? HwpInstallations.ChoosePreferred(found, token) : null;
-                return (found, manual ?? (automatic is null ? null : CreatePlan(automatic)));
+                bool needsChoice = stored is null && HwpInstallations.RequiresPathChoice(found, automatic);
+                string? preferred = stored is null && !needsChoice ? HwpInstallations.ChoosePreferred(found, token) : null;
+                return (found, manual ?? (preferred is null ? null : CreatePlan(preferred)), needsChoice);
             });
-            if (useAutomatic)
-            {
-                SaveHookSettings.WriteSelectedPath(null);
-            }
+            if (useAutomatic) SaveHookSettings.WriteAutomaticPath();
             ShowPaths(paths, plan?.HwpPath, showSingleCandidate: missingManual);
             if (missingManual)
             {
@@ -200,7 +207,13 @@ public partial class MainWindow : Window
             }
 
             ShowPlan(plan, manual is not null);
-            if (manual is null) SaveHookSettings.TryWriteDetectedPath(plan?.HwpPath);
+            if (needsChoice)
+            {
+                BuildStatus.Text = "한글이 여러 개 설치되어 있습니다. 목록에서 경로를 고른 뒤 [적용]을 누르거나 [자동 선택]을 누르세요.";
+                ActivityStatus.Text = "선택한 경로는 바로가기와 문서 더블클릭에도 사용합니다.";
+                return;
+            }
+            if (manual is null && automatic) SaveHookSettings.TryWriteDetectedPath(plan?.HwpPath);
             ActivityStatus.Text = plan is null
                 ? "한글 설치 폴더나 실행 파일을 직접 지정할 수 있습니다."
                 : DescribeRunningHangul(await Task.Run(HangulProcesses.GetState)) ?? "한글을 열 수 있습니다.";
@@ -264,8 +277,18 @@ public partial class MainWindow : Window
         _isUpdatingUi = true;
         try
         {
-            _useHook = SaveHookSettings.ReadHookEnabled();
-            ModeSwitch.IsChecked = _useHook;
+            try
+            {
+                _useHook = SaveHookSettings.ReadHookEnabled();
+                _modeAvailable = true;
+                ModeSwitch.IsChecked = _useHook;
+                ModeSettingStatus.Text = "바로가기나 문서 더블클릭 실행에도 이 설정이 적용됩니다.";
+            }
+            catch (Exception error) when (error is IOException or InvalidDataException)
+            {
+                _modeAvailable = false;
+                ModeSettingStatus.Text = error.Message;
+            }
             _allowCompatible = SaveHookSettings.ReadCompatibleEnabled();
             CompatSwitch.IsChecked = _allowCompatible;
         }
@@ -280,12 +303,14 @@ public partial class MainWindow : Window
     {
         if (_isUpdatingUi) return;
         bool selected = ModeSwitch.IsChecked == true;
-        if (selected == _useHook) return;
+        if (_modeAvailable && selected == _useHook) return;
 
         try
         {
             SaveHookSettings.WriteHookEnabled(selected);
             _useHook = selected;
+            _modeAvailable = true;
+            ModeSettingStatus.Text = "바로가기나 문서 더블클릭 실행에도 이 설정이 적용됩니다.";
             ActivityStatus.Text = selected
                 ? "다음 실행부터 HWP 저장 모드를 사용합니다."
                 : "다음 실행부터 일반 모드를 사용합니다.";
@@ -557,15 +582,34 @@ public partial class MainWindow : Window
         await RunOperation(async () =>
         {
             ActivityStatus.Text = "한글을 시작하는 중입니다.";
+            // 창을 열어 둔 사이 다른 런처에서 경로나 모드를 바꿨을 수 있다.
+            bool expectedMode = _useHook;
+            var (plan, changedPath) = await HwpInstallations.InspectWithTimeoutAsync(token =>
+            {
+                bool savedMode = SaveHookSettings.ReadHookEnabled();
+                string? savedPath = SaveHookSettings.ReadSelectedPathRaw();
+                if (savedPath is not null && !FileIdentity.SameFile(savedPath, selected.HwpPath))
+                    return ((LaunchPlan?)null, savedPath);
+                if (savedMode != expectedMode)
+                    return ((LaunchPlan?)null, (string?)null);
+                string? path = HwpInstallations.FindPreferred(selected.HwpPath, token);
+                if (path is null) throw new InvalidOperationException("선택한 한글 실행 파일을 찾을 수 없습니다.");
+                return ((LaunchPlan?)CreatePlan(path, forceNormal: !useHook), (string?)null);
+            });
+            if (changedPath is not null)
+            {
+                ShowPlan(null, manual: false);
+                HwpPath.Text = changedPath;
+                throw new InvalidOperationException("지정한 한글 경로가 바뀌었습니다. [다시 찾기]를 누른 뒤 다시 시도하세요.");
+            }
+            if (plan is null)
+            {
+                RefreshMode();
+                throw new InvalidOperationException("HWP 저장 모드 설정이 바뀌었습니다. 스위치를 확인한 뒤 다시 시도하세요.");
+            }
             _logPath = null;
             LogButton.Visibility = Visibility.Collapsed;
             VerifyButton.Visibility = Visibility.Collapsed;
-            LaunchPlan plan = await HwpInstallations.InspectWithTimeoutAsync(token =>
-            {
-                string? path = HwpInstallations.FindPreferred(selected.HwpPath, token);
-                if (path is null) throw new InvalidOperationException("선택한 한글 실행 파일을 찾을 수 없습니다.");
-                return CreatePlan(path, forceNormal: !useHook);
-            });
             if (useHook && !plan.Hooked)
             {
                 _plan = plan;
@@ -793,7 +837,7 @@ public partial class MainWindow : Window
             ActivityStatus.Text = "한글 설치 경로 확인이 지연됐습니다. [파일 선택…]으로 Hwp.exe를 직접 지정하거나 [다시 찾기]를 누르세요.";
         }
         catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException
-                                      or Win32Exception or InvalidOperationException or NotSupportedException or SecurityException)
+                                      or Win32Exception or InvalidOperationException or InvalidDataException or NotSupportedException or SecurityException)
         {
             ActivityStatus.Text = error.Message;
         }
@@ -807,7 +851,7 @@ public partial class MainWindow : Window
     private void UpdateButtons()
     {
         VerifyButton.IsEnabled = !_busy;
-        LaunchButton.IsEnabled = !_busy && _plan is not null &&
+        LaunchButton.IsEnabled = !_busy && _modeAvailable && _plan is not null &&
             string.Equals(HwpPath.Text, _plan.HwpPath, StringComparison.OrdinalIgnoreCase);
         LaunchButton.Content = !_useHook || _plan?.Hooked == false ? "일반 모드로 열기" : "한글 열기";
         ModeSwitch.IsEnabled = !_busy;
