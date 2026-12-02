@@ -51,7 +51,11 @@ def main() -> int:
     try:
         result = inspect(args.file)
     except Exception as exc:
-        print(json.dumps({'format': 'error', 'error': str(exc)}, ensure_ascii=False))
+        if args.file.is_dir():
+            error = f'Directory selected, not a file: {args.file}'
+        else:
+            error = str(exc)
+        print(json.dumps({'format': 'error', 'error': error}, ensure_ascii=False))
         return 5
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result['structuralCheck'] else 6

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -6,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security;
+using System.Threading;
 using HwpSaveHook.Launcher.Execution;
 using HwpSaveHook.Launcher.Inspection;
 
@@ -113,7 +115,7 @@ public static class HangulProcesses
                     !FileIdentity.SameFileOrContents(modulePath, expectedProfilerPath)) unknown = true;
                 if (hooked == true && requireCompilation)
                 {
-                    int token = targetToken ?? (path is null ? null : HwpBuildInspector.Inspect(path).TargetToken)
+                    int token = targetToken ?? (path is null ? null : TargetTokenFor(path))
                         ?? SaveHookLauncher.DefaultTargetToken;
                     RejitStatus status = RejitLog.ReadRunning(instance, token);
                     if (status == RejitStatus.Failed) unhooked = true;
@@ -131,6 +133,104 @@ public static class HangulProcesses
         {
             foreach (Process instance in instances) instance.Dispose();
         }
+    }
+
+    /// <summary>
+    /// 다른 런처가 방금 띄운 한글로 볼 시간. 시작 직후에는 프로파일러 DLL이 아직 로드되지 않았거나
+    /// ReJIT 요청 기록이 없어 시작 메뉴로 연 한글과 구분되지 않는다.
+    /// </summary>
+    public static readonly TimeSpan StartupWindow = TimeSpan.FromSeconds(10);
+
+    /// <summary>시작 중인 한글의 상태가 정해지기를 기다리는 최대 시간.</summary>
+    internal static readonly TimeSpan SettleTimeout = TimeSpan.FromSeconds(8);
+
+    private static readonly TimeSpan SettlePoll = TimeSpan.FromMilliseconds(200);
+
+    /// <summary>같은 세션에서 <paramref name="window"/> 안에 시작된 한글이 있으면 true.</summary>
+    internal static bool HasStartingInstance(TimeSpan window) =>
+        HasStartingInstance(window, "Hwp", LooksLikeHangulExecutable);
+
+    internal static bool HasStartingInstance(TimeSpan window, string processName, Func<string?, bool> looksLikeHangul)
+    {
+        if (window <= TimeSpan.Zero) return false;
+        int session;
+        using (Process current = Process.GetCurrentProcess()) session = current.SessionId;
+        DateTime since = DateTime.Now - window;
+        Process[] instances;
+        try { instances = Process.GetProcessesByName(processName); }
+        catch (InvalidOperationException) { return false; }
+        try
+        {
+            foreach (Process instance in instances)
+            {
+                try
+                {
+                    if (instance.SessionId != session || instance.HasExited) continue;
+                    // 시작 시각을 읽지 못하는 프로세스는 시작 중으로 보지 않는다(기존의 보수적 판정 유지).
+                    if (instance.StartTime > since && looksLikeHangul(HwpInstallations.TryGetProcessPath(instance.Id)))
+                        return true;
+                }
+                catch (Exception error) when (error is InvalidOperationException or Win32Exception) { }
+            }
+            return false;
+        }
+        finally
+        {
+            foreach (Process instance in instances) instance.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// 상태가 미적용·확인 불가로 보이는데 막 시작된 한글이 있으면, 요청 접수 등 결정적인 상태가 될 때까지 기다린다.
+    /// 시작 시간 창을 벗어났거나 시한이 지나면 마지막으로 읽은 상태를 그대로 돌려준다.
+    /// </summary>
+    internal static RunningHangulState WaitForSettledState(Func<RunningHangulState> read, Func<bool> starting,
+        TimeSpan timeout, TimeSpan poll, CancellationToken cancellationToken = default)
+    {
+        var elapsed = Stopwatch.StartNew();
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            RunningHangulState state = read();
+            if (state is not (RunningHangulState.SomeUnhooked or RunningHangulState.Unknown) ||
+                elapsed.Elapsed >= timeout || !starting())
+                return state;
+            if (cancellationToken.WaitHandle.WaitOne(poll)) cancellationToken.ThrowIfCancellationRequested();
+        }
+    }
+
+    internal static RunningHangulState WaitForSettledStateForPath(string path, int? targetToken,
+        CancellationToken cancellationToken = default) =>
+        WaitForSettledState(() => GetStateForPath(path, targetToken), () => HasStartingInstance(StartupWindow),
+            SettleTimeout, SettlePoll, cancellationToken);
+
+    private static readonly ConcurrentDictionary<string, (long Length, DateTime Written, int? Token)> TokenCache =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>실행 중 한글의 대상 토큰. 실행 파일 전체를 읽으므로 크기·수정 시각이 같으면 이전 결과를 쓴다.</summary>
+    internal static int? TargetTokenFor(string path) =>
+        TargetTokenFor(path, file => HwpBuildInspector.Inspect(file).TargetToken);
+
+    internal static int? TargetTokenFor(string path, Func<string, int?> inspect)
+    {
+        FileInfo info;
+        try
+        {
+            info = new FileInfo(path);
+            if (!info.Exists) return inspect(path);
+        }
+        catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException
+                                      or NotSupportedException or SecurityException)
+        {
+            return inspect(path);
+        }
+
+        if (TokenCache.TryGetValue(info.FullName, out var cached) &&
+            cached.Length == info.Length && cached.Written == info.LastWriteTimeUtc)
+            return cached.Token;
+        int? token = inspect(path);
+        TokenCache[info.FullName] = (info.Length, info.LastWriteTimeUtc, token);
+        return token;
     }
 
     /// <summary>프로세스에 이름이 같은 모듈이 있으면 true, 없으면 false, 읽지 못하면 null.</summary>

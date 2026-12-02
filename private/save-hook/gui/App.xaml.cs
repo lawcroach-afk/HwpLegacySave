@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -157,146 +158,42 @@ public partial class App : Application
 
     private const string Title = "한글 HWP 저장 런처";
 
-    private static async Task<int> RunTransparentAsync(string[] forwardedArgs)
+    /// <summary>투명 실행의 WPF 상호작용. 판정과 대기는 <see cref="TransparentRunner"/>가 맡는다.</summary>
+    private sealed class WpfTransparentInteraction : ITransparentInteraction
     {
-        try
+        public (bool Confirmed, string? SelectedPath) ChooseInstallation(IReadOnlyList<string> choices)
         {
-            // 한컴 업데이트나 기본 앱 변경으로 풀린 한글 문서 연결을 다시 감싼다(연동을 켠 사용자만).
-            await Task.Run(TryRepairAssociation);
-
-            LaunchPlan? plan;
-            bool useHook;
-            while (true)
-            {
-                var launch = await HwpInstallations.InspectWithTimeoutAsync(token =>
-                {
-                    LaunchPathResolution path = HwpInstallations.ResolveLaunchPath(token);
-                    token.ThrowIfCancellationRequested();
-                    if (path.Path is null) return (Plan: (LaunchPlan?)null, UseHook: false, Path: path);
-
-                    bool enabled = SaveHookSettings.ReadHookEnabled();
-                    LaunchPlan resolved = SaveHookLauncher.CreatePlan(path.Path, SaveHookLauncher.DefaultProfilerPath,
-                        SaveHookLauncher.ProfilerClsid, ClrKind.NetFramework, SaveHookLauncher.DefaultExpectedSha256,
-                        forceRunWithoutHook: !enabled, allowCompatible: SaveHookSettings.ReadCompatibleEnabled());
-                    return (Plan: (LaunchPlan?)resolved, UseHook: enabled, Path: path);
-                }, TimeSpan.FromSeconds(15));
-
-                if (launch.Path.Choices.Count > 0)
-                {
-                    var choice = new InstallationChoiceWindow(launch.Path.Choices);
-                    if (choice.ShowDialog() != true) return 0;
-                    if (choice.SelectedPath is string selected) SaveHookSettings.WriteSelectedPath(selected);
-                    else SaveHookSettings.WriteAutomaticPath();
-                    continue;
-                }
-
-                plan = launch.Plan;
-                useHook = launch.UseHook;
-                if (launch.Path.Discovered && SaveHookSettings.ReadAutomaticPathEnabled())
-                    await Task.Run(() => SaveHookSettings.TryWriteDetectedPath(plan?.HwpPath));
-                break;
-            }
-
-            if (plan is null)
-            {
-                MessageBox.Show(
-                    "한글 실행 파일(Hwp.exe)을 찾을 수 없습니다.\n한글 HWP 저장 런처(HwpSaveHook.exe)를 먼저 실행해 한글 경로를 지정해 주세요.",
-                    "한글 HWP 저장 런처",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Warning);
-                return 3;
-            }
-
-            RunningHangulState running = await Task.Run(() => HangulProcesses.GetStateForPath(plan.HwpPath,
-                plan.Hooked ? plan.TargetToken : null));
-            RunningHangulState? approvedUnverifiedState = null;
-            if (running == RunningHangulState.OtherInstallation)
-            {
-                MessageBox.Show(
-                    "선택한 경로와 다른 한글이 실행 중입니다.\n열린 문서를 저장하고 한글을 모두 닫은 뒤 다시 여세요.",
-                    Title, MessageBoxButton.OK, MessageBoxImage.Warning);
-                return 0;
-            }
-
-            if (useHook && !plan.Hooked)
-            {
-                // 예: 한컴 자동 업데이트로 Hwp.exe 빌드가 바뀐 경우. 조용히 일반 모드로 열면 HWPX로 저장된다.
-                MessageBoxResult answer = MessageBox.Show(
-                    "HWP 저장 모드를 적용할 수 없어 한글을 일반 모드로 엽니다.\n" +
-                    "이 상태로 저장하면 HWPX(.hwpx)로 바뀔 수 있습니다.\n\n" +
-                    $"사유: {SaveHookLauncher.DescribePlan(plan)}\n\n" +
-                    "일반 모드로 열까요? 한글 HWP 저장 런처(HwpSaveHook.exe)를 열면 자세한 상태를 볼 수 있습니다.",
-                    Title, MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel);
-                if (answer != MessageBoxResult.OK) return 0;
-            }
-            else if (plan.Hooked && running is RunningHangulState.SomeUnhooked or RunningHangulState.Unknown)
-            {
-                string reason = running == RunningHangulState.SomeUnhooked
-                    ? "이미 실행 중인 한글에 HWP 저장 모드를 적용하지 못했습니다."
-                    : "이미 실행 중인 한글에 HWP 저장 모드가 적용됐는지 확인할 수 없습니다.";
-                MessageBoxResult answer = MessageBox.Show(
-                    $"{reason}\n그 한글 창에서 문서를 저장하면 HWPX(.hwpx)로 바뀔 수 있습니다. 그래도 문서를 열까요?",
-                    Title, MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
-                if (answer != MessageBoxResult.Yes) return 0;
-                approvedUnverifiedState = running;
-            }
-
-            string? log = plan.Hooked ? RejitLog.NewPath() : null;
-            TransparentLaunchResult result = await Task.Run(() =>
-                UpdateTransaction.UseRuntimeFiles(AppDomain.CurrentDomain.BaseDirectory,
-                    () => SaveHookLauncher.LaunchTransparent(plan, forwardedArgs, log, approvedUnverifiedState)));
-            using Process child = result.Process;
-            if (log is not null)
-            {
-                RejitStatus status = await RejitLog.WaitAsync(child, log, waitForCompilation: false,
-                    TimeSpan.FromSeconds(12), targetToken: plan.TargetToken);
-                if (status is RejitStatus.NotObserved or RejitStatus.ProcessExited or RejitStatus.Failed)
-                {
-                    RunningHangulState final = await Task.Run(() => HangulProcesses.GetStateForPath(plan.HwpPath, plan.TargetToken));
-                    bool forwarded = status == RejitStatus.ProcessExited &&
-                        (final is RunningHangulState.AllHooked or RunningHangulState.Pending || final == approvedUnverifiedState);
-                    if (!forwarded)
-                    {
-                        MessageBox.Show("열린 한글에 HWP 저장 모드를 적용했는지 확인할 수 없습니다. 저장한 파일의 확장자와 형식을 확인해 주세요.",
-                            Title, MessageBoxButton.OK, MessageBoxImage.Warning);
-                        return 5;
-                    }
-                    // 문서를 기존 창으로 넘기고 끝난 실행의 로그는 다시 쓰이지 않는다. 쌓이면 실행 중인 한글의 로그 보존 한도를 잠식한다.
-                    RejitLog.TryDelete(log);
-                }
-            }
-            return 0;
+            var choice = new InstallationChoiceWindow(choices);
+            if (choice.ShowDialog() != true) return (false, null);
+            return (true, choice.SelectedPath);
         }
-        catch (TimeoutException)
+
+        public bool ConfirmNormalMode(string detail)
         {
+            // 예: 한컴 자동 업데이트로 Hwp.exe 빌드가 바뀐 경우. 조용히 일반 모드로 열면 HWPX로 저장된다.
+            return MessageBox.Show(
+                "HWP 저장 모드를 적용할 수 없어 한글을 일반 모드로 엽니다.\n" +
+                "이 상태로 저장하면 HWPX(.hwpx)로 바뀔 수 있습니다.\n\n" +
+                $"사유: {detail}\n\n" +
+                "일반 모드로 열까요? 한글 HWP 저장 런처(HwpSaveHook.exe)를 열면 자세한 상태를 볼 수 있습니다.",
+                Title, MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel) == MessageBoxResult.OK;
+        }
+
+        public bool ConfirmUnverifiedRunning(string reason) =>
             MessageBox.Show(
-                "한글 설치 경로 확인 시간이 초과되었습니다.\n한글 HWP 저장 런처를 실행해 Hwp.exe 경로를 직접 지정해 주세요.",
-                "한글 HWP 저장 런처",
-                MessageBoxButton.OK,
-                MessageBoxImage.Warning);
-            return 4;
-        }
-        catch (Exception error)
-        {
-            MessageBox.Show(
-                $"한글을 실행하지 못했습니다.\n{error.Message}",
-                "한글 HWP 저장 런처",
-                MessageBoxButton.OK,
-                MessageBoxImage.Error);
-            return 1;
-        }
+                $"{reason}\n그 한글 창에서 문서를 저장하면 HWPX(.hwpx)로 바뀔 수 있습니다. 그래도 문서를 열까요?",
+                Title, MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
     }
 
-    private static void TryRepairAssociation()
+    private static async Task<int> RunTransparentAsync(string[] forwardedArgs)
     {
-        try
+        TransparentResult result = await TransparentRunner.RunAsync(
+            forwardedArgs, AppDomain.CurrentDomain.BaseDirectory, new WpfTransparentInteraction());
+        if (result.NoticeMessage is not null)
         {
-            WindowsIntegration.RepairFileAssociation(WindowsIntegration.GetCurrentLauncherExecutablePath());
+            MessageBox.Show(result.NoticeMessage, result.NoticeTitle ?? Title,
+                MessageBoxButton.OK, result.ExitCode == 1 ? MessageBoxImage.Error : MessageBoxImage.Warning);
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException
-                                      or System.Security.SecurityException or InvalidOperationException)
-        {
-            // 연결 복구는 부가 기능이다. 실패해도 문서는 연다.
-        }
+        return result.ExitCode;
     }
 }

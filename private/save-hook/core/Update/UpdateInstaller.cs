@@ -12,6 +12,7 @@ using System.Security;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using HwpSaveHook.Launcher.Discovery;
 using HwpSaveHook.Launcher.Execution;
 using HwpSaveHook.Launcher.Inspection;
 using HwpSaveHook.Launcher.Platform;
@@ -272,6 +273,8 @@ public static class UpdateInstaller
             string installedExe = Path.Combine(target, RequiredFiles[0]);
             if (!SameFileContents(helper, installedExe))
                 throw new InvalidDataException("설치된 런처가 변경되었습니다. 새로 열린 런처에서 다시 시도하세요.");
+            // 실행 중인 EXE는 교체할 수 없어 교체 도중 롤백된다. 파일을 바꾸기 전에 멈춘다.
+            EnsureNoOtherLauncher(installedExe);
 
             UpdateManifest manifest = ReadSignedManifest(work, PublicKeyBase64, CurrentVersion);
             version = manifest.Version.ToString();
@@ -393,23 +396,75 @@ public static class UpdateInstaller
         if (Directory.Exists(StagingRoot)) PruneStaging(StagingRoot, DateTime.UtcNow);
     }
 
-    public static Process LaunchRecoveryHelper(string launcher, string[] forwardedArgs)
+    public static Process LaunchRecoveryHelper(string launcher, string[] forwardedArgs) =>
+        LaunchRecoveryHelper(launcher, forwardedArgs, StagingRoot);
+
+    internal static Process LaunchRecoveryHelper(string launcher, string[] forwardedArgs, string stagingRoot)
     {
-        string work = Path.Combine(StagingRoot, "recovery-" + Guid.NewGuid().ToString("N"));
+        string work = Path.Combine(stagingRoot, "recovery-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(work);
-        string helper = Path.Combine(work, RequiredFiles[0]);
-        File.Copy(launcher, helper);
-        File.Copy(launcher + ".config", helper + ".config");
-        using Process current = Process.GetCurrentProcess();
-        string arguments = string.Join(" ", new[]
+        try
         {
-            "--recover-update", "--install-dir", Path.GetDirectoryName(launcher)!,
-            "--parent-pid", current.Id.ToString(CultureInfo.InvariantCulture),
-            "--parent-start", current.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture),
-            "--relaunch"
-        }.Concat(new[] { "--forward" }).Concat(forwardedArgs).Select(QuoteArgument));
-        return Process.Start(new ProcessStartInfo(helper, arguments) { UseShellExecute = false })
-            ?? throw new InvalidOperationException("업데이트 복구 도우미를 시작하지 못했습니다.");
+            // 정리(PruneStaging)는 lease가 있는 작업만 대상으로 한다. 도우미가 시작되지 못해도 나중에 지워지게 먼저 만든다.
+            using (File.Create(Path.Combine(work, "lease"))) { }
+            string helper = Path.Combine(work, RequiredFiles[0]);
+            File.Copy(launcher, helper);
+            File.Copy(launcher + ".config", helper + ".config");
+            using Process current = Process.GetCurrentProcess();
+            string arguments = string.Join(" ", new[]
+            {
+                "--recover-update", "--install-dir", Path.GetDirectoryName(launcher)!,
+                "--parent-pid", current.Id.ToString(CultureInfo.InvariantCulture),
+                "--parent-start", current.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture),
+                "--relaunch"
+            }.Concat(new[] { "--forward" }).Concat(forwardedArgs).Select(QuoteArgument));
+            return Process.Start(new ProcessStartInfo(helper, arguments) { UseShellExecute = false })
+                ?? throw new InvalidOperationException("업데이트 복구 도우미를 시작하지 못했습니다.");
+        }
+        catch
+        {
+            TryDeleteDirectory(work);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// 같은 실행 파일로 떠 있는 다른 런처 프로세스 수(현재 프로세스 제외). 다른 창이나 문서 열기 확인 창이 남아 있으면
+    /// 실행 중인 EXE를 교체할 수 없어 업데이트가 롤백된다.
+    /// </summary>
+    public static int CountOtherLauncherProcesses(string executable) =>
+        CountOtherLauncherProcesses(executable, Path.GetFileNameWithoutExtension(executable));
+
+    internal static int CountOtherLauncherProcesses(string executable, string processName)
+    {
+        int self;
+        using (Process current = Process.GetCurrentProcess()) self = current.Id;
+        Process[] processes;
+        try { processes = Process.GetProcessesByName(processName); }
+        catch (InvalidOperationException) { return 0; }
+        int count = 0;
+        foreach (Process process in processes)
+        {
+            using (process)
+            {
+                try
+                {
+                    if (process.Id == self || process.HasExited) continue;
+                    string? path = HwpInstallations.TryGetProcessPath(process.Id);
+                    if (path is not null && FileIdentity.SameFile(path, executable)) count++;
+                }
+                catch (Exception error) when (error is InvalidOperationException or Win32Exception) { }
+            }
+        }
+        return count;
+    }
+
+    internal const string OtherLauncherMessage =
+        "같은 위치에서 실행 중인 다른 런처 창(또는 문서 열기 확인 창)이 있어 업데이트하지 않았습니다. 다른 런처 창을 모두 닫은 뒤 다시 시도하세요.";
+
+    private static void EnsureNoOtherLauncher(string executable)
+    {
+        if (CountOtherLauncherProcesses(executable) > 0) throw new InvalidOperationException(OtherLauncherMessage);
     }
 
     public static UpdateResult RecoverAfterParentExit(string helper, string directory, int parent, long start)
@@ -447,6 +502,7 @@ public static class UpdateInstaller
             return new UpdateResult("recovered", null, null);
         if (!UpdateTransaction.MatchesRecoveryLauncher(directory, helper))
             throw new InvalidDataException("복구를 시작한 런처와 설치된 런처가 일치하지 않습니다.");
+        EnsureNoOtherLauncher(Path.Combine(directory, RequiredFiles[0]));
         return SaveHookLauncher.StartSingleInstance(isHangulRunning, () =>
         {
             UpdateTransaction.Recover(directory);

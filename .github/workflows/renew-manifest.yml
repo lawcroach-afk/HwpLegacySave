@@ -62,7 +62,17 @@ jobs:
             throw "Unexpected artifact URL: $($manifest.artifact_url)"
           }
           $zip = Join-Path $env:RUNNER_TEMP 'HwpSaveHook-win-x64.zip'
-          Invoke-WebRequest -Uri $manifest.artifact_url -OutFile $zip
+          $downloaded = $false
+          for ($attempt = 1; $attempt -le 3 -and -not $downloaded; $attempt++) {
+            try {
+              Invoke-WebRequest -Uri $manifest.artifact_url -OutFile $zip
+              $downloaded = $true
+            } catch {
+              Write-Output "::warning::Release download attempt $attempt failed: $($_.Exception.Message)"
+              if ($attempt -lt 3) { Start-Sleep -Seconds (10 * $attempt) }
+            }
+          }
+          if (-not $downloaded) { throw "Failed to download $($manifest.artifact_url) after 3 attempts." }
           $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
           if ($hash -ne $manifest.sha256) { throw "Release ZIP hash $hash does not match manifest $($manifest.sha256)" }
           dotnet build private/save-hook/launcher/HwpSaveHook.Launcher.csproj -c Release -r win-x64

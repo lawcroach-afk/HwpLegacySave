@@ -436,6 +436,12 @@ public partial class MainWindow : Window
             OpenUrl(UpdateInstaller.ReleasesUrl);
             return;
         }
+        if (UpdateInstaller.CountOtherLauncherProcesses(launcher) > 0)
+        {
+            // 실행 중인 다른 런처의 EXE는 교체할 수 없어 다운로드 뒤 매번 롤백된다.
+            ActivityStatus.Text = "같은 위치에서 실행 중인 다른 런처 창(또는 문서 열기 확인 창)이 있습니다. 모두 닫은 뒤 다시 설치하세요.";
+            return;
+        }
 
         var answer = MessageBox.Show(this,
             $"버전 {FormatVersion(manifest.Version)}을 내려받아 설치합니다.\n설치 중 런처가 닫혔다가 다시 열립니다. 열려 있는 한글은 먼저 저장하고 닫아 주세요.",

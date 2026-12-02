@@ -61,6 +61,25 @@ public static class HwpBuildInspector
 
     private const long MaxImageBytes = 512L * 1024 * 1024;
 
+    /// <summary>해시와 구조 분석이 바이트를 공유하도록 파일을 한 번만 읽는다. 크기 초과·읽기 실패면 null.</summary>
+    internal static byte[]? TryReadImage(string path)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists || info.Length > MaxImageBytes) return null;
+            return File.ReadAllBytes(path);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    /// <summary>버전 정보만 가볍게 읽는다. Inspect의 버전 판독과 같은 예외 범위를 쓴다.</summary>
+    internal static string? TryGetFileVersion(string path)
+    {
+        try { return FileVersionInfo.GetVersionInfo(path).FileVersion?.Trim(); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or FileNotFoundException) { return null; }
+    }
+
     /// <summary>
     /// IL 지문. 한글 2022 교육기관용의 ConvertToHwpxPath는 에디션을 확인한 뒤에만 고유한 .hwpx 경로를 만든다.
     /// 이 호출이 없으면 반환값의 의미가 달라졌을 수 있어 false 반환을 적용하지 않는다.
@@ -131,6 +150,10 @@ public static class HwpBuildInspector
                 error is BadImageException ? error.Message : "invalid-image");
         }
     }
+
+    /// <summary>이미 읽은 바이트를 파싱하고 버전 정보를 덧붙인다. Inspect(path)와 같은 결과다.</summary>
+    internal static HwpBuildInfo InspectImage(byte[] image, string? fileVersion) =>
+        InspectImage(image) with { FileVersion = fileVersion, ProductName = DescribeProduct(fileVersion) };
 
     private static HwpBuildInfo InspectCore(Image pe)
     {

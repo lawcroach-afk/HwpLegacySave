@@ -134,28 +134,11 @@ public static class SaveHookLauncher
         }
     }
 
-    /// <summary>
-    /// fail-safe 게이트. 프로파일러가 없거나, 대상 해시가 기대값과 다르거나, 해시를 못 읽으면
-    /// 후킹하지 않는다. 오프셋·메서드가 다른 빌드에 손대면 크래시·문서 손상 위험(설계 §6).
-    /// </summary>
-    public static GateResult EvaluateGate(string? actualSha256, bool profilerExists, string expectedSha256)
+    /// <summary>바이트의 SHA-256(대문자 16진). TryHashFile과 같은 형식이다.</summary>
+    internal static string ToHexHash(byte[] bytes)
     {
-        if (!profilerExists)
-        {
-            return new(HookDecision.RunWithoutHook, "profiler-missing", actualSha256);
-        }
-
-        if (actualSha256 is null)
-        {
-            return new(HookDecision.RunWithoutHook, "hwp-unreadable", null);
-        }
-
-        if (!string.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
-        {
-            return new(HookDecision.RunWithoutHook, "build-hash-mismatch", actualSha256);
-        }
-
-        return new(HookDecision.Hook, "build-hash-match", actualSha256);
+        using SHA256 hash = SHA256.Create();
+        return BitConverter.ToString(hash.ComputeHash(bytes)).Replace("-", "");
     }
 
     /// <summary>
@@ -201,12 +184,17 @@ public static class SaveHookLauncher
         string resolvedHwp = Path.GetFullPath(hwpPath);
         string resolvedProfiler = Path.GetFullPath(profilerDllPath);
         bool profilerExists = File.Exists(resolvedProfiler);
-        string? actual = TryHashFile(resolvedHwp);
+        // 해시와 구조 분석이 같은 바이트를 공유한다. 파일이 크거나 읽지 못하면
+        // actual은 null이어서 hwp-unreadable로 거부된다(512MB 초과 포함).
+        byte[]? image = HwpBuildInspector.TryReadImage(resolvedHwp);
+        string? actual = image is null ? null : ToHexHash(image);
         KnownHwpBuild? known = HwpBuildCatalog.Find(actual);
         bool expectedMatch = actual is not null && string.Equals(actual, expectedSha256, StringComparison.OrdinalIgnoreCase);
 
-        // 검증된 빌드는 카탈로그 값을 쓰고, 그 밖에는 구조를 직접 읽는다.
-        HwpBuildInfo? build = known is null && actual is not null ? HwpBuildInspector.Inspect(resolvedHwp) : null;
+        // 검증된 빌드는 카탈로그 값을 쓰고, 그 밖에는 읽은 바이트로 구조를 직접 분석한다.
+        // 버전은 카탈로그 빌드의 거부 경로(명시 핀 불일치) 진단에도 쓰이므로 actual이 있으면 읽는다.
+        string? fileVersion = actual is not null ? HwpBuildInspector.TryGetFileVersion(resolvedHwp) : null;
+        HwpBuildInfo? build = known is null && actual is not null ? HwpBuildInspector.InspectImage(image!, fileVersion) : null;
         string? label = known is not null ? $"{known.Product} {known.FileVersion}"
             : build is null ? null
             : string.Join(" ", new[] { build.ProductName, build.FileVersion }.Where(part => !string.IsNullOrEmpty(part)));
@@ -234,11 +222,22 @@ public static class SaveHookLauncher
         {
             // 검증 목록 밖의 빌드는 프로파일러도 이름·시그니처·토큰으로 다시 확인한다(compatible 모드).
             // --expected-sha256로 직접 지정한 해시가 맞으면 개발자 확인으로 보고 구조 판정 없이 시도한다.
-            build ??= HwpBuildInspector.Inspect(resolvedHwp);
+            // image는 actual이 null이 아닐 때 non-null이다(위에서 함께 결정된다).
+            build ??= HwpBuildInspector.InspectImage(image!, fileVersion);
             token = build.TargetToken ?? DefaultTargetToken;
-            gate = expectedMatch
-                ? new GateResult(HookDecision.Hook, "build-hash-match", actual)
-                : EvaluateStructure(build, actual, allowCompatible);
+            if (!expectedMatch && !IsDefaultExpected(expectedSha256))
+            {
+                // 사용자가 명시한 핀과 실제 해시가 다르면 구조가 맞아도 후킹하지 않는다.
+                gate = new GateResult(HookDecision.RunWithoutHook, "expected-hash-mismatch", actual);
+            }
+            else
+            {
+                gate = expectedMatch && (known is not null || IsDefaultExpected(expectedSha256))
+                    ? new GateResult(HookDecision.Hook, "build-hash-match", actual)
+                    : expectedMatch
+                        ? new GateResult(HookDecision.Hook, "explicit-hash-match", actual)
+                        : EvaluateStructure(build, actual, allowCompatible);
+            }
             mode = TargetMode.Compatible;
         }
 
@@ -307,6 +306,8 @@ public static class SaveHookLauncher
         return plan.Reason switch
         {
             "build-hash-match" => $"{label} · 검증된 빌드 · HWP 저장 사용 가능",
+            "explicit-hash-match" => $"{label} · 직접 지정한 해시와 일치 · HWP 저장 사용 가능(개발자 확인)",
+            "expected-hash-mismatch" => "지정한 해시와 다른 한글 실행 파일입니다. --expected-sha256 값을 확인하세요.",
             "compatible-signature" => $"{label} · 검증되지 않은 빌드(실험) · 저장 형식 변환 코드 구조 일치",
             "compatible-needs-opt-in" => $"{label} · 검증되지 않은 빌드입니다. 구조가 같아 아래 '검증되지 않은 한글 버전에도 시도'를 켜면 적용할 수 있습니다.",
             "native-build-unsupported" => $"{label} · 이 버전의 Hwp.exe는 .NET 기반이 아니어서 이 방식으로 바꿀 수 없습니다. OFF로 일반 실행하세요.",
@@ -346,17 +347,29 @@ public static class SaveHookLauncher
             {
                 RunningHangulState current = HangulProcesses.GetStateForPath(plan.HwpPath,
                     plan.Hooked ? plan.TargetToken : null);
-                ValidateTransparentState(plan.Hooked, current, approvedUnverifiedState);
+                // 잠금을 쥔 채 기다리면 동시에 연 다른 문서의 런처가 시간 초과된다. 시작 중이면 호출자가 잠금 밖에서 기다린다.
+                bool starting = plan.Hooked && current is RunningHangulState.SomeUnhooked or RunningHangulState.Unknown &&
+                                current != approvedUnverifiedState &&
+                                HangulProcesses.HasStartingInstance(HangulProcesses.StartupWindow);
+                ValidateTransparentState(plan.Hooked, current, approvedUnverifiedState, starting);
             });
 
+    /// <param name="hangulStarting">
+    /// 방금 시작된 한글이 있어 미적용·확인 불가가 시작 과정의 일시 상태일 수 있으면 true.
+    /// 이때는 거부 대신 <see cref="HangulStartingException"/>으로 다시 시도를 요청한다.
+    /// </param>
     internal static void ValidateTransparentState(bool hooked, RunningHangulState current,
-        RunningHangulState? approvedUnverifiedState)
+        RunningHangulState? approvedUnverifiedState, bool hangulStarting = false)
     {
         if (current == RunningHangulState.OtherInstallation)
             throw new HangulAlreadyRunningException("다른 경로의 한글이 실행 중입니다. 문서를 저장하고 한글을 모두 닫은 뒤 다시 여세요.");
         if (hooked && current is RunningHangulState.SomeUnhooked or RunningHangulState.Unknown &&
             current != approvedUnverifiedState)
+        {
+            if (hangulStarting)
+                throw new HangulStartingException("한글이 시작되는 중입니다. 잠시 후 다시 시도하세요.");
             throw new HangulAlreadyRunningException("한글의 HWP 저장 모드 상태가 바뀌었습니다. 파일을 다시 열어 현재 상태를 확인해 주세요.");
+        }
     }
 
     internal static TransparentLaunchResult LaunchTransparentCore(
@@ -507,4 +520,7 @@ public static class SaveHookLauncher
 #endif
 }
 
-public sealed class HangulAlreadyRunningException(string message) : InvalidOperationException(message);
+public class HangulAlreadyRunningException(string message) : InvalidOperationException(message);
+
+/// <summary>다른 런처가 방금 띄운 한글의 상태가 아직 정해지지 않았다. 잠금을 놓고 기다린 뒤 다시 시도한다.</summary>
+public sealed class HangulStartingException(string message) : HangulAlreadyRunningException(message);
