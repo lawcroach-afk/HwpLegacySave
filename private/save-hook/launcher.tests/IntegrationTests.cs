@@ -90,6 +90,23 @@ internal static class IntegrationTests
                 h.Check("assoc: does not treat --open-like substring as wrapper flag",
                     WindowsIntegration.ClassifyWrapperCommand($"\"{launcherExe}\" --open-other \"%1\"", launcherExe) == IntegrationStatus.Disabled);
 
+                string envVarName = "HWP_AUDIT_TEST_EXE_" + Guid.NewGuid().ToString("N");
+                Environment.SetEnvironmentVariable(envVarName, @"C:\Custom\Hwp.exe");
+                try
+                {
+                    string wrappedEnv = WindowsIntegration.BuildWrapperCommand(launcherExe, $"%{envVarName}% %1 /n");
+                    h.Check("assoc: expands unquoted env var executable without corrupting arguments",
+                        wrappedEnv == $"\"{Path.GetFullPath(launcherExe)}\" --open \"%1\" /n");
+                }
+                finally
+                {
+                    Environment.SetEnvironmentVariable(envVarName, null);
+                }
+
+                string absentSettingsDir = Path.Combine(dir, "never-created-settings");
+                h.Check("assoc: disabling with an absent settings directory succeeds cleanly",
+                    h.Try(() => WindowsIntegration.DisableFileAssociation(absentSettingsDir, testRegistryRoot, testProgId)));
+
                 // 여러 ProgId 되돌리기 정보: 형식 2 왕복과 이전 형식(단일 ProgId) 읽기
                 string backupFile = SaveHookSettings.GetAssociationBackupFilePath(settingsDir);
                 const string hncCommand = @"""C:\Hnc\Hwp.exe"" ""%1""";

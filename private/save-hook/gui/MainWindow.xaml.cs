@@ -24,6 +24,7 @@ namespace HwpSaveHook.Gui;
 public partial class MainWindow
 {
         private LaunchPlan? _plan;
+        private bool _isManualPath;
         private string? _logPath;
         private bool _useHook;
         private bool _allowCompatible;
@@ -56,12 +57,14 @@ public partial class MainWindow
             CompatSwitch.Checked += CompatChanged;
             CompatSwitch.Unchecked += CompatChanged;
             VersionText.Text = $"버전 {FormatVersion(UpdateInstaller.CurrentVersion)}";
-            Activated += (_, _) =>
+            Activated += async (_, _) =>
             {
-                if (!_busy)
+                if (_busy) return;
+                bool compatibleChanged = RefreshMode();
+                RefreshIntegrationStatus();
+                if (compatibleChanged && _plan is LaunchPlan current)
                 {
-                    RefreshMode();
-                    RefreshIntegrationStatus();
+                    await RefreshPlanAsync(current.HwpPath);
                 }
             };
         }

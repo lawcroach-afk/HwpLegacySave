@@ -24,10 +24,13 @@ using HwpSaveHook.Launcher.Update;
 // 사용법:
 //   hwp-save-hook plan   [options]            대상 탐지·해시·계획만 JSON으로 출력(프로세스 미실행)
 //   hwp-save-hook launch [options] [-- args]  계획대로 자식 Hwp.exe 실행(후킹 가능 시 후킹)
-//   hwp-save-hook inspect [--hwp PATH]         새 빌드 지원에 필요한 해시·버전·MVID·대상 토큰 출력
+//   hwp-save-hook inspect [--hwp PATH]        새 빌드 지원에 필요한 해시·버전·MVID·대상 토큰 출력
+//   hwp-save-hook list                        PC의 한글 설치본 및 오토메이션 등록 목록 출력
+//   hwp-save-hook export-hwp INPUT OUTPUT     한글 오토메이션으로 HWPX 문서를 HWP로 내보내기
 //   hwp-save-hook update-keygen --private-key-out FILE   업데이트 서명 키 생성(공개키 출력)
 //   hwp-save-hook update-sign --version V --artifact ZIP --url URL --out FILE
 //                 [--private-key-env NAME] [--expires-in-days N]   서명된 updates/latest.json 생성
+//   hwp-save-hook update-verify --version V --artifact ZIP --manifest FILE  릴리스 매니페스트 검증
 // 옵션:
 //   --hwp PATH              Hwp.exe 경로(미지정 시 레지스트리/기본 경로 자동 탐지)
 //   --profiler DLL          x86 프로파일러 DLL(기본: 런처 옆 profiler/HwpSaveHookProfiler.dll)

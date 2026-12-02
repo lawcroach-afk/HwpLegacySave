@@ -28,8 +28,9 @@ public partial class MainWindow
             await Start(_useHook && _plan?.Hooked == true);
         }
 
-        private void RefreshMode()
+        private bool RefreshMode()
         {
+            bool previousCompatible = _allowCompatible;
             _isUpdatingUi = true;
             try
             {
@@ -53,6 +54,16 @@ public partial class MainWindow
                 _isUpdatingUi = false;
             }
             UpdateButtons();
+            return _allowCompatible != previousCompatible;
+        }
+
+        private async Task RefreshPlanAsync(string hwpPath)
+        {
+            await RunOperation(async () =>
+            {
+                LaunchPlan updated = await HwpInstallations.InspectWithTimeoutAsync(_ => CreatePlan(hwpPath));
+                ShowPlan(updated, _isManualPath);
+            });
         }
 
         private void ModeChanged(object sender, RoutedEventArgs e)
@@ -103,11 +114,7 @@ public partial class MainWindow
 
             if (_plan is LaunchPlan current)
             {
-                await RunOperation(async () =>
-                {
-                    _plan = await HwpInstallations.InspectWithTimeoutAsync(_ => CreatePlan(current.HwpPath));
-                    BuildStatus.Text = DescribeBuild(_plan);
-                });
+                await RefreshPlanAsync(current.HwpPath);
             }
             ActivityStatus.Text = selected
                 ? "검증되지 않은 버전에도 시도합니다. 저장한 뒤 파일 형식을 꼭 확인하세요."
@@ -122,17 +129,19 @@ public partial class MainWindow
                 ActivityStatus.Text = "한글을 시작하는 중입니다.";
                 // 창을 열어 둔 사이 다른 런처에서 경로나 모드를 바꿨을 수 있다.
                 bool expectedMode = _useHook;
-                var (plan, changedPath) = await HwpInstallations.InspectWithTimeoutAsync(token =>
+                bool expectedCompatible = _allowCompatible;
+                var (plan, changedPath, modeChanged) = await HwpInstallations.InspectWithTimeoutAsync(token =>
                 {
                     bool savedMode = SaveHookSettings.ReadHookEnabled();
+                    bool savedCompatible = SaveHookSettings.ReadCompatibleEnabled();
                     string? savedPath = SaveHookSettings.ReadSelectedPathRaw();
                     if (savedPath is not null && !FileIdentity.SameFile(savedPath, selected.HwpPath))
-                        return ((LaunchPlan?)null, savedPath);
-                    if (savedMode != expectedMode)
-                        return ((LaunchPlan?)null, (string?)null);
+                        return ((LaunchPlan?)null, savedPath, false);
+                    if (savedMode != expectedMode || savedCompatible != expectedCompatible)
+                        return ((LaunchPlan?)null, (string?)null, true);
                     string? path = HwpInstallations.FindPreferred(selected.HwpPath, token);
                     if (path is null) throw new InvalidOperationException("선택한 한글 실행 파일을 찾을 수 없습니다.");
-                    return ((LaunchPlan?)CreatePlan(path, forceNormal: !useHook), (string?)null);
+                    return ((LaunchPlan?)CreatePlan(path, forceNormal: !useHook), (string?)null, false);
                 });
                 if (changedPath is not null)
                 {
@@ -140,9 +149,14 @@ public partial class MainWindow
                     HwpPath.Text = changedPath;
                     throw new InvalidOperationException("지정한 한글 경로가 바뀌었습니다. [다시 찾기]를 누른 뒤 다시 시도하세요.");
                 }
-                if (plan is null)
+                if (modeChanged || plan is null)
                 {
-                    RefreshMode();
+                    bool compatibleChanged = RefreshMode();
+                    if (compatibleChanged)
+                    {
+                        LaunchPlan refreshed = await HwpInstallations.InspectWithTimeoutAsync(_ => CreatePlan(selected.HwpPath));
+                        ShowPlan(refreshed, _isManualPath);
+                    }
                     throw new InvalidOperationException("HWP 저장 모드 설정이 바뀌었습니다. 스위치를 확인한 뒤 다시 시도하세요.");
                 }
                 _logPath = null;

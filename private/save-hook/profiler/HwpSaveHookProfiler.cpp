@@ -1,6 +1,7 @@
 // Startup CLR profiler for the verified Hwp.exe save path (design §8-3).
 #include <windows.h>
 #include <cor.h>
+#include <corerror.h>
 #include <corprof.h>
 #include <atomic>
 #include <cstring>
@@ -114,7 +115,17 @@ static mdMethodDef ReadExpectedToken()
 class CProfiler : public ICorProfilerCallback4
 {
 public:
-    ~CProfiler() { if (m_info) m_info->Release(); }
+    ~CProfiler()
+    {
+        if (m_workerDone) CloseHandle(m_workerDone);
+        // Shutdown()이 실행되지 않은 초기 실패 경로에서만 여기서 m_info를 해제한다.
+        // Shutdown()이 실행된 경우 m_info 해제는 Shutdown()이 안전하게 처리한다.
+        if (m_info && !m_shuttingDown.load(std::memory_order_acquire))
+        {
+            m_info->Release();
+            m_info = nullptr;
+        }
+    }
 
     // IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
@@ -148,7 +159,8 @@ public:
         if (length == 0 || length >= ARRAYSIZE(m_executable)) return E_FAIL;
 
         const WCHAR* separator = wcsrchr(m_executable, L'\\');
-        if (_wcsicmp(separator ? separator + 1 : m_executable, TARGET_MODULE_BASENAME) != 0) return S_OK;
+        if (_wcsicmp(separator ? separator + 1 : m_executable, TARGET_MODULE_BASENAME) != 0)
+            return CORPROF_E_PROFILER_CANCEL_ACTIVATION;
 
         m_compatibleMode = ReadCompatibleMode();
         m_expectedToken = ReadExpectedToken();
@@ -179,14 +191,45 @@ public:
 
     HRESULT STDMETHODCALLTYPE Shutdown() override
     {
+        m_shuttingDown.store(true, std::memory_order_release);
         m_targetModule.store(0);
-        if (m_info) Log("Shutdown.");
+
+        bool safeToReleaseInfo = true;
+        int state = m_workerState.load(std::memory_order_acquire);
+        while (state == WorkerIdle || state == WorkerScheduled)
+        {
+            if (m_workerState.compare_exchange_weak(state, WorkerCancelled, std::memory_order_acq_rel))
+                break;
+        }
+        if (state == WorkerCallingRuntime)
+        {
+            if (m_workerDone)
+            {
+                safeToReleaseInfo = WaitForSingleObject(m_workerDone, 500) == WAIT_OBJECT_0;
+            }
+            else
+            {
+                safeToReleaseInfo = m_workerState.load(std::memory_order_acquire) == WorkerFinished;
+            }
+        }
+
+        if (m_info)
+        {
+            Log("Shutdown%s.", safeToReleaseInfo ? "" : " (worker still active; skipping info release)");
+            if (safeToReleaseInfo)
+            {
+                ICorProfilerInfo4* info = m_info;
+                m_info = nullptr;
+                info->Release();
+            }
+        }
         return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE ModuleLoadFinished(ModuleID moduleId, HRESULT status) override
     {
-        if (FAILED(status) || !m_info || m_targetModule.load() || !VerifyTarget(moduleId))
+        if (FAILED(status) || !m_info || m_shuttingDown.load(std::memory_order_acquire) ||
+            m_targetModule.load() || !VerifyTarget(moduleId))
         {
             return S_OK;
         }
@@ -195,6 +238,14 @@ public:
         if (!m_targetModule.compare_exchange_strong(empty, moduleId)) return S_OK;
         Log("ModuleLoadFinished: verified target module (moduleId=%p token=0x%08lX mode=%s).",
             (void*)moduleId, (ULONG)m_targetToken.load(), m_compatibleMode ? "compatible" : "verified");
+
+        m_workerDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        int idle = WorkerIdle;
+        if (!m_workerState.compare_exchange_strong(idle, WorkerScheduled, std::memory_order_acq_rel))
+        {
+            m_targetModule.store(0);
+            return S_OK;
+        }
 
         // RequestReJIT may suspend the CLR. Return from this callback without waiting for it.
         AddRef();
@@ -206,6 +257,8 @@ public:
         else
         {
             const DWORD error = GetLastError();
+            int scheduled = WorkerScheduled;
+            m_workerState.compare_exchange_strong(scheduled, WorkerIdle, std::memory_order_acq_rel);
             m_targetModule.store(0);
             Release();
             Log("ModuleLoadFinished: could not create ReJIT worker (error=%lu).", error);
@@ -451,33 +504,51 @@ private:
     static DWORD WINAPI RequestOnWorker(void* state)
     {
         auto* profiler = static_cast<CProfiler*>(state);
-        ModuleID moduleId = profiler->m_targetModule.load();
-        if (moduleId)
+        int expected = WorkerScheduled;
+        if (profiler->m_workerState.compare_exchange_strong(expected, WorkerCallingRuntime, std::memory_order_acq_rel))
         {
-            mdMethodDef method = profiler->m_targetToken.load();
+            ModuleID moduleId = profiler->m_targetModule.load();
             ICorProfilerInfo4* info = profiler->m_info;
-            const HRESULT hr = info->InitializeCurrentThread();
-            if (SUCCEEDED(hr))
+            if (moduleId && info && !profiler->m_shuttingDown.load(std::memory_order_acquire))
             {
-                const HRESULT request = info->RequestReJIT(1, &moduleId, &method);
-                Log("RequestReJIT: target moduleId=%p token=0x%08lX hr=0x%08lX.",
-                    (void*)moduleId, (ULONG)method, (ULONG)request);
-                LogRejitState(method, request == S_OK ? "request-accepted" : "failed");
+                mdMethodDef method = profiler->m_targetToken.load();
+                const HRESULT hr = info->InitializeCurrentThread();
+                if (SUCCEEDED(hr))
+                {
+                    const HRESULT request = info->RequestReJIT(1, &moduleId, &method);
+                    Log("RequestReJIT: target moduleId=%p token=0x%08lX hr=0x%08lX.",
+                        (void*)moduleId, (ULONG)method, (ULONG)request);
+                    LogRejitState(method, request == S_OK ? "request-accepted" : "failed");
+                }
+                else
+                {
+                    Log("RequestReJIT: InitializeCurrentThread failed, hr=0x%08lX.", (ULONG)hr);
+                    LogRejitState(method, "failed");
+                }
             }
-            else
-            {
-                Log("RequestReJIT: InitializeCurrentThread failed, hr=0x%08lX.", (ULONG)hr);
-                LogRejitState(method, "failed");
-            }
+            profiler->m_workerState.store(WorkerFinished, std::memory_order_release);
         }
+        if (profiler->m_workerDone) SetEvent(profiler->m_workerDone);
         profiler->Release();
         return 0;
     }
+
+    enum WorkerState : int
+    {
+        WorkerIdle = 0,
+        WorkerScheduled = 1,
+        WorkerCallingRuntime = 2,
+        WorkerCancelled = 3,
+        WorkerFinished = 4,
+    };
 
     LONG m_refCount = 1;
     ICorProfilerInfo4* m_info = nullptr;
     std::atomic<ModuleID> m_targetModule{0};
     std::atomic<mdMethodDef> m_targetToken{mdMethodDefNil};
+    std::atomic<int> m_workerState{WorkerIdle};
+    std::atomic<bool> m_shuttingDown{false};
+    HANDLE m_workerDone = nullptr;
     bool m_compatibleMode = false;
     mdMethodDef m_expectedToken = mdTokenNil;
     WCHAR m_executable[1024]{};

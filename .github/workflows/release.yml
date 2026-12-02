@@ -3,11 +3,11 @@ name: Release
 # v* 태그를 올리면 배포 ZIP을 빌드하고, 서명된 업데이트 매니페스트를 릴리스와 main의 updates/latest.json에 게시한다.
 # 필요한 저장소 Secret: HWPSAVEHOOK_UPDATE_PRIVATE_KEY (hwp-save-hook update-keygen이 만든 PKCS#8 base64)
 
+# 릴리스는 반드시 main에 포함된 vX.Y.Z 태그 푸시로만 트리거한다.
 on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
 
 permissions:
   contents: write

@@ -312,10 +312,20 @@ public static class WindowsIntegration
     internal static string BuildWrapperCommand(string launcherExePath, string? originalCommand)
     {
         if (!IsHangulCommand(originalCommand)) return BuildWrapperCommand(launcherExePath);
-        string trimmed = originalCommand!.Trim();
-        string rest = trimmed.StartsWith("\"", StringComparison.Ordinal)
-            ? trimmed.Substring(trimmed.IndexOf('"', 1) + 1)
-            : trimmed.Substring(trimmed.IndexOf(".exe", StringComparison.OrdinalIgnoreCase) + 4);
+        string trimmed = Environment.ExpandEnvironmentVariables(originalCommand!).Trim();
+        string rest;
+        if (trimmed.StartsWith("\"", StringComparison.Ordinal))
+        {
+            int closing = trimmed.IndexOf('"', 1);
+            if (closing <= 1) return BuildWrapperCommand(launcherExePath);
+            rest = trimmed.Substring(closing + 1);
+        }
+        else
+        {
+            int exe = trimmed.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+            if (exe <= 0) return BuildWrapperCommand(launcherExePath);
+            rest = trimmed.Substring(exe + 4);
+        }
         rest = QuoteDocumentPlaceholders(rest.Trim());
         if (rest.IndexOf("%1", StringComparison.Ordinal) < 0 && rest.IndexOf("%L", StringComparison.OrdinalIgnoreCase) < 0)
         {
@@ -602,7 +612,7 @@ public static class WindowsIntegration
         List<AssociationBackup> remaining = customProgId is null ? [] : backup.Where(entry =>
             !string.Equals(entry.ProgId, customProgId, StringComparison.OrdinalIgnoreCase)).ToList();
         if (remaining.Count > 0) WriteAssociationBackup(backupFile, remaining);
-        else File.Delete(backupFile);
+        else if (File.Exists(backupFile)) File.Delete(backupFile);
 
         if (classesSubKeyPrefix is null)
         {

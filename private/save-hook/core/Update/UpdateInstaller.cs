@@ -206,10 +206,6 @@ public static class UpdateInstaller
     }
 
     /// <summary>
-    /// 헬퍼 exe와 같은 폴더에서 실행해야 하는 관리 어셈블리를 복사한다.
-    /// GUI가 Core를 별도 DLL로 참조하므로 헬퍼 폴더에도 함께 둔다.
-    /// </summary>
-    /// <summary>
     /// 현재 런처를 임시 폴더로 복사해 헬퍼로 실행한다. 호출자는 바로 종료해야 한다.
     /// </summary>
     public static Process LaunchHelper(string work, string installDirectory, string launcherExecutable, bool relaunch)
@@ -409,7 +405,8 @@ public static class UpdateInstaller
             using (File.Create(Path.Combine(work, "lease"))) { }
             string helper = Path.Combine(work, RequiredFiles[0]);
             File.Copy(launcher, helper);
-            File.Copy(launcher + ".config", helper + ".config");
+            string config = launcher + ".config";
+            if (File.Exists(config)) File.Copy(config, helper + ".config");
             using Process current = Process.GetCurrentProcess();
             string arguments = string.Join(" ", new[]
             {
@@ -620,13 +617,24 @@ public static class UpdateInstaller
         {
             foreach (DirectoryInfo directory in new DirectoryInfo(root).EnumerateDirectories())
             {
+                string leasePath = Path.Combine(directory.FullName, "lease");
                 if (!(IsWorkspace(directory.FullName, root, "update-") || IsWorkspace(directory.FullName, root, "recovery-")) ||
                     (directory.Attributes & FileAttributes.ReparsePoint) != 0 ||
                     utcNow - directory.LastWriteTimeUtc < TimeSpan.FromDays(7) ||
-                    !File.Exists(Path.Combine(directory.FullName, "lease"))) continue;
+                    !File.Exists(leasePath)) continue;
                 try
                 {
-                    using var lease = OpenStageLease(directory.FullName);
+                    using (OpenStageLease(directory.FullName))
+                    {
+                        foreach (FileSystemInfo entry in directory.EnumerateFileSystemInfos())
+                        {
+                            if (string.Equals(entry.FullName, leasePath, StringComparison.OrdinalIgnoreCase)) continue;
+                            if (entry is DirectoryInfo sub) sub.Delete(recursive: true);
+                            else entry.Delete();
+                        }
+                        File.Delete(leasePath);
+                    }
+                    // lease 핸들을 닫은 뒤에 폴더를 삭제해 비-POSIX 삭제 환경에서도 ERROR_DIR_NOT_EMPTY를 피한다.
                     TryDeleteDirectory(directory.FullName);
                 }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException) { }

@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Threading;
 using HwpSaveHook.Launcher;
 using HwpSaveHook.Launcher.Discovery;
 using HwpSaveHook.Launcher.Execution;
@@ -27,6 +28,7 @@ public partial class App : Application
 
         if (e.Args.Length > 0 && e.Args[0] == "--smoke")
         {
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
             try
             {
                 string directory = AppDomain.CurrentDomain.BaseDirectory;
@@ -36,7 +38,14 @@ public partial class App : Application
                     return;
                 }
                 _ = new MainWindow(smoke: true);
-                _ = new InstallationChoiceWindow(["Hwp 2022", "Hwp 2024"]);
+                // TransparentRunner.RunAsync의 ConfigureAwait(false) 이후 스레드풀(MTA)에서
+                // UI 스레드(STA)로 마샬링해 InstallationChoiceWindow를 생성할 수 있는지 검증한다.
+                var interaction = new WpfTransparentInteraction(Dispatcher);
+                await Task.Run(() => interaction.InvokeOnUi(() =>
+                {
+                    _ = new InstallationChoiceWindow(["Hwp 2022", "Hwp 2024"]);
+                    return true;
+                }));
                 Shutdown(0);
             }
             catch (Exception)
@@ -159,36 +168,40 @@ public partial class App : Application
     private const string Title = "한글 HWP 저장 런처";
 
     /// <summary>투명 실행의 WPF 상호작용. 판정과 대기는 <see cref="TransparentRunner"/>가 맡는다.</summary>
-    private sealed class WpfTransparentInteraction : ITransparentInteraction
+    private sealed class WpfTransparentInteraction(Dispatcher dispatcher) : ITransparentInteraction
     {
-        public (bool Confirmed, string? SelectedPath) ChooseInstallation(IReadOnlyList<string> choices)
-        {
-            var choice = new InstallationChoiceWindow(choices);
-            if (choice.ShowDialog() != true) return (false, null);
-            return (true, choice.SelectedPath);
-        }
+        internal T InvokeOnUi<T>(Func<T> action) =>
+            dispatcher.CheckAccess() ? action() : dispatcher.Invoke(action);
 
-        public bool ConfirmNormalMode(string detail)
-        {
-            // 예: 한컴 자동 업데이트로 Hwp.exe 빌드가 바뀐 경우. 조용히 일반 모드로 열면 HWPX로 저장된다.
-            return MessageBox.Show(
-                "HWP 저장 모드를 적용할 수 없어 한글을 일반 모드로 엽니다.\n" +
-                "이 상태로 저장하면 HWPX(.hwpx)로 바뀔 수 있습니다.\n\n" +
-                $"사유: {detail}\n\n" +
-                "일반 모드로 열까요? 한글 HWP 저장 런처(HwpSaveHook.exe)를 열면 자세한 상태를 볼 수 있습니다.",
-                Title, MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel) == MessageBoxResult.OK;
-        }
+        public (bool Confirmed, string? SelectedPath) ChooseInstallation(IReadOnlyList<string> choices) =>
+            InvokeOnUi(() =>
+            {
+                var choice = new InstallationChoiceWindow(choices);
+                if (choice.ShowDialog() != true) return (false, (string?)null);
+                return (true, choice.SelectedPath);
+            });
+
+        public bool ConfirmNormalMode(string detail) =>
+            InvokeOnUi(() =>
+                // 예: 한컴 자동 업데이트로 Hwp.exe 빌드가 바뀐 경우. 조용히 일반 모드로 열면 HWPX로 저장된다.
+                MessageBox.Show(
+                    "HWP 저장 모드를 적용할 수 없어 한글을 일반 모드로 엽니다.\n" +
+                    "이 상태로 저장하면 HWPX(.hwpx)로 바뀔 수 있습니다.\n\n" +
+                    $"사유: {detail}\n\n" +
+                    "일반 모드로 열까요? 한글 HWP 저장 런처(HwpSaveHook.exe)를 열면 자세한 상태를 볼 수 있습니다.",
+                    Title, MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel) == MessageBoxResult.OK);
 
         public bool ConfirmUnverifiedRunning(string reason) =>
-            MessageBox.Show(
-                $"{reason}\n그 한글 창에서 문서를 저장하면 HWPX(.hwpx)로 바뀔 수 있습니다. 그래도 문서를 열까요?",
-                Title, MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
+            InvokeOnUi(() =>
+                MessageBox.Show(
+                    $"{reason}\n그 한글 창에서 문서를 저장하면 HWPX(.hwpx)로 바뀔 수 있습니다. 그래도 문서를 열까요?",
+                    Title, MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes);
     }
 
-    private static async Task<int> RunTransparentAsync(string[] forwardedArgs)
+    private async Task<int> RunTransparentAsync(string[] forwardedArgs)
     {
         TransparentResult result = await TransparentRunner.RunAsync(
-            forwardedArgs, AppDomain.CurrentDomain.BaseDirectory, new WpfTransparentInteraction());
+            forwardedArgs, AppDomain.CurrentDomain.BaseDirectory, new WpfTransparentInteraction(Dispatcher));
         if (result.NoticeMessage is not null)
         {
             MessageBox.Show(result.NoticeMessage, result.NoticeTitle ?? Title,

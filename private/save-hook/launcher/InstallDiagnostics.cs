@@ -106,16 +106,15 @@ internal static class InstallDiagnostics
                 })
                     .GetAwaiter().GetResult();
             }
-            catch (TimeoutException error)
-            {
-                WriteJson(new JsonObject { ["status"] = "inspection-failed", ["error"] = error.Message });
-                return 5;
-            }
-            catch (Exception error) when (error is ArgumentException or IOException or UnauthorizedAccessException
-                                          or NotSupportedException or SecurityException)
+            catch (Exception error) when (error is ArgumentException or NotSupportedException)
             {
                 Console.Error.WriteLine(error.Message);
                 return 2;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException or TimeoutException)
+            {
+                WriteJson(new JsonObject { ["status"] = "inspection-failed", ["error"] = error.Message });
+                return 5;
             }
             if (output is null)
             {

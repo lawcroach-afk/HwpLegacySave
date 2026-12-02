@@ -184,6 +184,7 @@ public partial class MainWindow
                 VerifyButton.Visibility = Visibility.Collapsed;
             }
             _plan = plan;
+            _isManualPath = manual;
             HwpPath.Text = plan?.HwpPath ?? "";
             string status = DescribeBuild(plan);
             BuildStatus.Text = plan is null ? status : $"{(manual ? "직접 지정" : "자동 선택")} · {status}";

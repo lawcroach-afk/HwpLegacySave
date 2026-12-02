@@ -56,14 +56,39 @@ internal static class UpdateTransaction
 
     private static FileStream? AcquireRuntimeLock(string directory)
     {
+        // 런타임 실행끼리는 공유 읽기 잠금(FileShare.Read)을 함께 잡아 다중 문서 동시 열기 시
+        // 서로 막지 않으면서, 업데이트·복구의 배타 잠금(FileShare.None)과는 상호 배제를 유지한다.
         string path = Path.Combine(directory, WorkName + ".lock");
-        try { return OpenExclusive(path, TimeSpan.FromSeconds(3)); }
-        catch (UnauthorizedAccessException)
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        TimeSpan timeout = TimeSpan.FromSeconds(5);
+        while (true)
         {
-            // A standard user can run a protected installation even without permission to create the lock.
-            // If an update has created it, a read handle still excludes a writer.
-            try { return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read); }
-            catch (FileNotFoundException) { return null; }
+            try
+            {
+                return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            }
+            catch (FileNotFoundException)
+            {
+                try
+                {
+                    using (new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite)) { }
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // 읽기 전용 설치 폴더(Program Files 등)에서 잠금 파일이 아직 없으면 그대로 실행한다.
+                    return null;
+                }
+                catch (IOException error) when ((error.HResult & 0xffff) == 32 && elapsed.Elapsed < timeout)
+                {
+                    Thread.Sleep(100);
+                }
+            }
+            catch (IOException error) when ((error.HResult & 0xffff) == 32)
+            {
+                if (elapsed.Elapsed >= timeout)
+                    throw new IOException("업데이트가 진행 중이어서 지금 한글을 시작할 수 없습니다. 잠시 후 다시 시도하세요.", error);
+                Thread.Sleep(100);
+            }
         }
     }
 

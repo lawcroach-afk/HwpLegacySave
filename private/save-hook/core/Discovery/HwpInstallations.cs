@@ -209,8 +209,11 @@ public static class HwpInstallations
                 if (!string.IsNullOrWhiteSpace(documentType))
                     AddCandidate(candidates, ReadRegistry(RegistryHive.ClassesRoot, view, $@"{documentType}\shell\open\command"));
 
-                string? userChoice = ReadRegistry(RegistryHive.CurrentUser, view,
-                    $@"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{extension}\UserChoice", "ProgId");
+                string? userChoice =
+                    ReadRegistry(RegistryHive.CurrentUser, view,
+                        $@"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{extension}\UserChoiceLatest\ProgId", "ProgId")
+                    ?? ReadRegistry(RegistryHive.CurrentUser, view,
+                        $@"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{extension}\UserChoice", "ProgId");
                 if (!string.IsNullOrWhiteSpace(userChoice) && !PathComparer.Equals(userChoice, documentType))
                     AddCandidate(candidates, ReadRegistry(RegistryHive.ClassesRoot, view, $@"{userChoice}\shell\open\command"));
             }
@@ -348,7 +351,8 @@ public static class HwpInstallations
 
     private static string? ReadAutomationServer(RegistryView view)
     {
-        string? classId = ReadRegistry(RegistryHive.ClassesRoot, view, @"HWPFrame.HwpObject\CLSID");
+        string? classId = ReadRegistry(RegistryHive.ClassesRoot, view, @"HWPFrame.HwpObject\CLSID")
+            ?? ReadRegistry(RegistryHive.ClassesRoot, view, @"HWPFrame.HwpObject.2\CLSID");
         if (!Guid.TryParse(classId, out Guid clsid)) return null;
 
         string key = $@"CLSID\{clsid:B}\LocalServer32";

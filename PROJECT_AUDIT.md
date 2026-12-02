@@ -1,313 +1,326 @@
 # Project Audit
 
-- 감사 기준일: 2026-12-02 (KST)
-- 대상: `main` HEAD `ab17f2d` + 작업 트리의 미커밋 변경(`SaveHookLauncher`·`HwpBuildInspector`의 해시 핀 처리와 단일 읽기, `renew-manifest.yml` 재시도, `inspect_format.py` 메시지, 관련 테스트)
-- 범위: 저장소 전체(GUI, 공용 코어, CLI, 테스트, x86 프로파일러, 릴리스 워크플로, 개발 도구). 코드는 수정하지 않았다.
-- 이전 감사([PROJECT_AUDIT_2.md](PROJECT_AUDIT_2.md), [PROJECT_AUDIT_3.md](PROJECT_AUDIT_3.md), 이 파일의 이전 판)의 지적 사항은 현재 코드에 반영됐다. 이 보고서는 그 위에서 남은 문제만 다룬다.
-
-> **조치 상태 (2026-12-02, 작업 트리 기준).** 아래 본문은 감사 당시의 기록이다. 이후 다음과 같이 조치했고 자체 테스트 270/270이 통과했다.
+> **감사 기준 시점:** 2026-12-02 (대상 저장소: `d:\twbeatles-repos\HwpLegacySave-clean`, 기준 커밋 `6ea0488`, 제품 버전 `1.4.4`)  
+> **감사 원칙:** 코드 수정 없이 기능 구현·런타임 안정성 관점에서 CodeGraph 구조 분석, 전체 프로덕션 소스 직접 열람, 반증 확인, 기존 테스트 스위트 및 `.NET Framework 4.8` 런타임 검증을 수행함.
 >
-> | 항목 | 조치 |
-> |---|---|
-> | ISSUE-001 | `HangulProcesses.HasStartingInstance`·`WaitForSettledState(ForPath)` 추가. 10초 안에 시작된 한글이 있으면 최대 8초까지 결정적 상태를 기다린다. 잠금 안 재검증은 `HangulStartingException`으로 재시도를 요청하고, `App.RunTransparentAsync`는 잠금을 놓은 뒤 기다렸다가 최대 3회 시도한다. 사후 확인도 같은 대기를 쓴다. 프로파일러가 끝내 확인되지 않는 한글(시작 메뉴로 연 경우)은 기존처럼 거부한다(가짜 `Hwp.exe`로 8초 대기 후 `SomeUnhooked` 확인). |
-> | ISSUE-002 | `UpdateInstaller.CountOtherLauncherProcesses` 추가. GUI는 내려받기 전에, 도우미는 교체 직전(`Apply`)과 복구 직전(`RecoverPendingUpdate`)에 같은 실행 파일의 다른 프로세스를 검사해 파일을 바꾸지 않고 안내한다. |
-> | 복구 도우미 폴더 누수 | `LaunchRecoveryHelper`가 폴더 생성 직후 `lease`를 만들고, 실패하면 폴더를 지운다. |
-> | GUI 상태 조회 전체 읽기 | `HangulProcesses.TargetTokenFor`가 경로·크기·수정 시각으로 대상 토큰을 캐시한다. |
-> | `EvaluateGate` | 운영에서 쓰지 않는 메서드를 제거하고 해당 테스트를 `CreatePlan` 기반(읽기 불가, 핀 대소문자 무시)으로 옮겼다. |
-> | 문서 | `docs/BUILD.md`에 동시 열기 대기와 업데이트 사전 검사 설명, `docs/MANUAL-VERIFICATION.md`에 다중 열기·다른 런처 창 업데이트 항목을 추가했다. |
-> | 미조치 | Phase 3의 `RunTransparentAsync` 전체 코어 분리(대기·재시도 판정만 코어로 옮김)와 테스트 파일 분할. |
+> **후속 조치 완료 (v1.4.5):** 본 감사 완료 후 아래 Phase 1~3 전체 수정 사항(`ISSUE-001`~`006`, 잠재 기능 격차 1~7, 문서·주석 불일치 1~4)을 코드와 워크플로에 모두 반영했습니다. `Build-Local.ps1` 전체 빌드·x86 프로파일러 `InstantiateProbe`(비대상 `CANCEL_ACTIVATION` 포함)·확장 `--smoke`(MTA→STA `Dispatcher` 마샬링)·자체 테스트 **293/293 통과(0 실패)** 및 `.NET Framework 4.8` 런타임 `PruneStaging` 검증을 마쳤습니다. (아래 본문은 감사 시점의 원본 기록입니다.)
 
 ---
 
 ## 1. Executive Summary
 
-**전체 상태:** 성숙하고 방어적으로 작성된 Windows 전용 도구다. 업데이트 교체는 저널·백업·커밋 표식으로 되돌릴 수 있고, HWPX 내보내기는 기존 파일을 덮어쓰지 않는다. 파일 연결은 되돌리기 정보를 남기고 현재 값의 소유권을 확인한 뒤에만 바꾼다. 설정 쓰기는 원자적이다. 판정이 불확실하면 후킹을 하지 않거나 사용자에게 묻는 쪽으로 수렴한다. 자체 테스트 257건이 모두 통과했다.
-
-**전체 위험도: 낮음(Low).** 데이터 손상·유실로 이어지는 경로는 찾지 못했다.
-
-**가장 중요한 문제**
-
-| 순서 | 문제 | 우선순위 / 신뢰도 |
-|---|---|---|
-| 1 | 여러 문서를 동시에 열면(탐색기 다중 선택 후 Enter, 빠른 연속 더블클릭) 두 번째 이후 런처가 방금 시작된 한글을 "HWP 저장 모드 미적용"으로 오판해 문서 열기를 거부하거나 경고한다 (ISSUE-001) | Medium / Likely |
-| 2 | 같은 설치 폴더의 다른 런처 창이 열려 있으면 자동 업데이트가 매번 롤백되며, 사전 검사나 원인 안내가 없다 (ISSUE-002) | Low / Confirmed |
-| 3 | 복구 도우미 시작이 실패하면 `%LOCALAPPDATA%\HwpSaveHook\updates\recovery-*` 폴더가 정리 대상에서 영구히 빠진다 (Gap) | Low / Confirmed Gap |
-| 4 | GUI·투명 실행(`App.RunTransparentAsync`) 흐름에는 자동 테스트가 없다. 1번 경합도 이 공백 때문에 드러나지 않았다 (Gap) | Confirmed Gap |
-
-**데이터 손상/유실 가능성:** 찾지 못했다. 위 문제는 모두 "열지 않음", "경고 표시", "업데이트 롤백"처럼 안전한 방향으로 실패한다.
-
-**가장 먼저 수정할 영역:** 투명 실행(`--open`)의 실행 중 한글 상태 판정(`HangulProcesses.GetStateForPath` → `SaveHookLauncher.ValidateTransparentState`)에서 "다른 런처가 막 시작한 한글"을 별도로 처리하는 부분.
+* **프로젝트 전체 상태:** 전반적으로 방어적 설계 수준이 매우 높다. 파일 해시·메타데이터·IL 지문 기반 2중 게이트, 세션/설치 폴더 잠금, 저널 기반 업데이트 트랜잭션 및 롤백, 격리 워커 기반 HWPX 내보내기, 레지스트리 백업/복구 등 핵심 안전장치가 체계적으로 구현되어 있다. 그러나 최근 Phase 3 구조 리팩터링(커밋 `3913b5a`) 과정에서 도입된 **WPF STA 스레드 위반 회귀 버그**와 네이티브 프로파일러 종료 경합, 복구 도우미 시작 예외, 다중 창 설정 동기화 누락 등 기능·런타임 안정성 이슈가 확인되었다.
+* **전체 위험도:** **Medium-High** (핵심 저장 유지 로직과 파일 무결성 보호는 견고하나, 다중 설치 PC의 투명 실행이 확정적으로 실패하는 회귀 결함과 네이티브 종료 경합이 존재함)
+* **가장 중요한 문제 5개:**
+  1. **[ISSUE-001] (High / Confirmed):** 투명 실행(`--open`)에서 다중 한글 설치 선택 창(`InstallationChoiceWindow`) 호출 시 `TransparentRunner.RunAsync`의 `.ConfigureAwait(false)`로 인해 스레드풀 MTA 스레드에서 WPF `Window`를 생성하여 `InvalidOperationException`(STA 스레드 필요)으로 매번 실행이 실패함.
+  2. **[ISSUE-002] (High / Likely):** 네이티브 x86 CLR 프로파일러(`HwpSaveHookProfiler.cpp`)의 `Shutdown()`이 ReJIT 워커 스레드(`RequestOnWorker`)의 완료를 동기화하지 않고 즉시 반환해, 문서 전달 직후 빠르게 종료되는 `Hwp.exe`에서 무효화된 `ICorProfilerInfo4` 접근/해제 경합이 발생할 수 있음.
+  3. **[ISSUE-003] (Medium / Confirmed):** 업데이트 복구 도우미 시작(`UpdateInstaller.LaunchRecoveryHelper`)이 `HwpSaveHook.exe.config` 존재를 확인하지 않고 무조건 복사해, `.config`가 누락/손상된 중단 상태에서 자동 복구 진입 자체가 차단됨.
+  4. **[ISSUE-004] (Medium / Confirmed):** 다른 창에서 `compatible-mode`를 변경한 뒤 기존 GUI 창이 다시 활성화되면 `RefreshMode()`가 `CompatSwitch` UI만 갱신하고 `_plan`을 재계산하지 않아, 스위치는 ON인데 한글이 일반 모드(`forceNormal: true`)로 실행되는 불일치가 발생함.
+  5. **[ISSUE-005] (Medium / Likely):** 탐색기에서 여러 문서를 동시에 열 때 `UpdateTransaction.UseRuntimeFiles`의 설치 폴더 잠금(`.hwpsavehook-update.lock`, 3초 제한) 경합 시 `TransparentRunner`가 재시도하지 않고 `IOException`으로 즉시 실패함.
+* **데이터 손상/유실 가능성 여부:** **낮음(제한적).**
+  * 설치된 `Hwp.exe` 바이너리와 시스템 파일은 디스크에서 수정하지 않으며(메모리 내 CLR ReJIT만 사용), HWPX 내보내기는 임시 파일 검증 후 비덮어쓰기 `File.Move`로 게시하고, 업데이트 교체는 저널·백업·스모크 테스트를 거친다.
+  * 다만 `[ISSUE-004]` 상황에서 사용자가 실험 모드가 켜진 것으로 오인해 일반 모드로 저장하면 의도와 달리 `.hwpx`로 저장될 수 있으며, `[ISSUE-003]`은 중단된 업데이트의 자동 복구를 방해한다.
+* **가장 먼저 수정해야 할 영역:**
+  1. `TransparentRunner.cs` / `App.xaml.cs`의 `WpfTransparentInteraction.ChooseInstallation` STA 스레드 마샬링 수정 (`[ISSUE-001]`)
+  2. `HwpSaveHookProfiler.cpp`의 `Shutdown()`–`RequestOnWorker` 수명 및 `ICorProfilerInfo4` 접근 동기화 (`[ISSUE-002]`)
+  3. `UpdateInstaller.LaunchRecoveryHelper`의 `.config` 조건부 복사 보완 및 `net48` GUI 회귀 테스트 추가 (`[ISSUE-003]`)
 
 ---
 
 ## 2. Project Understanding
 
-### 목적
-한글 2022 교육기관용·공공기관용처럼 `.hwp` 저장을 HWPX로 강제 전환하는 빌드에서 HWP5 저장을 유지한다. 설치 파일은 건드리지 않고, 런처가 띄운 `Hwp.exe`에 CLR 프로파일러를 붙여 `Hwp.HwpFrame::ConvertToHwpxPath`의 IL을 `return false`로 ReJIT 교체한다. 부가 기능으로 HWPX를 HWP로 내보내기(한글 COM 오토메이션), 서명된 자동 업데이트, 바탕화면 바로가기와 문서 더블클릭 연동(HKCU)을 제공한다.
+`README.md`, `docs/BUILD.md`, `docs/VERSION-COMPATIBILITY.md`, `updates/README.md`, `.csproj` 및 CodeGraph MCP 분석 결과를 바탕으로 정리한다. (`CLAUDE.md`, `AGENTS.md`는 저장소에 존재하지 않음.)
 
-루트에 `CLAUDE.md`·`AGENTS.md`는 없다. README, `docs/`, `private/save-hook/README.md`, `updates/README.md`로 파악했다.
-
-### 주요 Entrypoint
-
-| 진입점 | 파일 | 역할 |
-|---|---|---|
-| GUI 런처 (`HwpSaveHook.exe`, net48 x64 WPF) | [gui/App.xaml.cs](private/save-hook/gui/App.xaml.cs) `App_Startup` | 인자에 따라 아래 모드로 분기 |
-| ├ 일반 실행 | [gui/MainWindow.xaml.cs](private/save-hook/gui/MainWindow.xaml.cs) | 설치 탐색, 경로 지정, 한글 열기, 연동, 업데이트, 내보내기, 형식 확인 |
-| ├ `--open` (바로가기·더블클릭) | `App.RunTransparentAsync` | 창 없이 계획 수립 후 한글 실행 |
-| ├ `--apply-update` / `--recover-update` | `App.ApplyUpdate` | 임시 폴더에 복사된 도우미로 설치 교체·복구 |
-| ├ `--export-worker` | `HwpxExport.RunWorker` | STA에서 COM 변환을 수행하는 별도 프로세스 |
-| └ `--smoke` | `App_Startup` | 배포 파일 구조와 XAML 초기화만 확인 |
-| CLI (`hwp-save-hook`, net10) | [launcher/Program.cs](private/save-hook/launcher/Program.cs) | `plan`/`launch`/`inspect`/`list`/`export-hwp`/`update-*` (개발·릴리스용) |
-| 프로파일러 (x86 DLL) | [profiler/HwpSaveHookProfiler.cpp](private/save-hook/profiler/HwpSaveHookProfiler.cpp) | `Hwp.exe` 내부에서 대상 확인 후 ReJIT |
-| 릴리스 | [.github/workflows/release.yml](.github/workflows/release.yml), [renew-manifest.yml](.github/workflows/renew-manifest.yml) | 빌드·서명·매니페스트 게시, 만료 전 재서명 |
-
-### 핵심 모듈 (`private/save-hook/core/`)
-
-| 폴더 | 모듈 | 책임 |
-|---|---|---|
-| Inspection | `HwpBuildInspector`, `SavedFileInspector`, `FileIdentity` | PE·ECMA-335 메타데이터 파싱, HWP/HWPX 판정, 경로 별칭과 무관한 파일 동일성 |
-| Discovery | `HwpInstallations`, `HangulProcesses` | 레지스트리·폴더·바로가기·실행 중 프로세스 기반 탐색, 실행 중 한글의 적용 상태 |
-| Execution | `SaveHookLauncher`, `RejitStatus`(`RejitLog`), `HwpxExport` | 해시·구조 게이트, 자식 프로세스 환경 구성, 단일 실행 뮤텍스, ReJIT 로그 판독, 내보내기 |
-| Platform | `WindowsIntegration`, `SaveHookSettings` | 바로가기·파일 연결(HKCU)과 되돌리기 정보, 사용자 설정 파일 |
-| Update | `UpdateInstaller`, `UpdateTransaction`, `UpdateManifest` | 다운로드·서명 검증·스테이징, 저널 기반 교체·롤백 |
-
-### 데이터 저장 방식
-DB는 없다. 모든 상태는 파일과 레지스트리에 있다.
-
-- `%LOCALAPPDATA%\HwpSaveHook\`: `save-mode.txt`, `compatible-mode.txt`, `hwp-path*.txt`, `assoc-backup.txt`(원자적 교체 쓰기), `logs\hwp-*.log`(프로파일러 로그, 14일·200개 보존), `updates\`(스테이징, 결과 파일), `exports\`(내보내기 작업)
-- 설치 폴더: `.hwpsavehook-update.lock`, `.hwpsavehook-update\`(저널·백업·커밋/롤백 표식)
-- 레지스트리: `HKCU\Software\Classes\{ProgId}\shell\open\command`, 필요 시 `HKCU\Software\Classes\.hwp`
-
-### 외부 의존성
-- Windows API: Toolhelp32, `QueryFullProcessImageName`, `MoveFileEx`, `StgOpenStorage`, `GetBinaryType`, Shell Link COM, `SHChangeNotify`
-- 한글: `Hwp.exe`(대상), `HWPFrame.HwpObject` COM 오토메이션(내보내기)
-- 네트워크: `raw.githubusercontent.com`(매니페스트), GitHub Releases(ZIP). 모두 HTTPS이며 ECDSA P-256 서명과 SHA-256으로 검증한다.
-- 외부 NuGet 패키지 없이 BCL만 사용한다(.NET Framework 4.8 / .NET 10).
-
-### 핵심 실행 흐름
-
-```text
-[문서 더블클릭]
-Explorer → HwpSaveHook.exe --open "%1"
-  → App.RunTransparentAsync
-  → TryRepairAssociation (HKCU 래퍼 복구)
-  → HwpInstallations.ResolveLaunchPath (hwp-path.txt → 자동 탐지 캐시 → 전체 탐지 / 다중 설치면 선택 창)
-  → SaveHookLauncher.CreatePlan (전체 읽기 1회 → SHA-256 → 카탈로그 / 구조 분석 → GateResult)
-  → HangulProcesses.GetStateForPath (모듈 목록 + ReJIT 로그) → 필요 시 경고 대화상자
-  → UpdateTransaction.UseRuntimeFiles (설치 잠금, 복구 대기 확인)
-  → SaveHookLauncher.LaunchTransparent (Local\HwpSaveHook.Launch 뮤텍스 → 상태 재검증 → Process.Start + COR_* 환경)
-  → [Hwp.exe] 프로파일러: 경로·MVID·토큰 확인 → RequestReJIT → IL 교체 → 로그
-  → RejitLog.WaitAsync (최대 12초) → 결과/경고
-
-[업데이트]
-MainWindow.CheckForUpdate → UpdateInstaller.Check (HTTPS + 서명·만료·버전)
-  → InstallUpdate → Stage (ZIP 다운로드, 크기·해시) → LaunchHelper (EXE 복사, 부모 종료)
-  → [도우미] Apply: 부모 종료 대기 → 설치 잠금 → 설치 EXE 동일성 → 재검증
-  → StartSingleInstance(한글 미실행) → UpdateTransaction.Recover → Replace
-     (백업 → 저널 → MoveFileEx 교체, 런처 EXE 마지막 → 새 EXE --smoke → 커밋)
-  → 실패 시 저널 역순 롤백 → 결과 파일 → 런처 재실행 → ConsumeResult 표시
-
-[HWPX → HWP 내보내기]
-MainWindow.Export_Click → HwpxExport.ExportAsync → 도우미 프로세스 --export-worker
-  → 입력 HWPX 후보 확인, 출력 미존재 확인 → StartSingleInstance(한글 미실행)
-  → COM Open/GetTextFile("HWP")/Quit → base64 디코드 → 같은 폴더 임시 파일
-  → HWP5 구조 확인 → 게시 게이트 선점 → File.Move(덮어쓰기 없음) → 응답 파일
-```
+* **프로젝트 목적:** 교육기관용·공공기관용 한글(실기 검증: 한글 2022 교육기관용 `12.0.0.4645` x86, 그 외 구조 호환 빌드는 실험 모드)에서 디스크 바이너리를 수정하지 않고 런타임 CLR ReJIT 프로파일러를 연결해 `Hwp.HwpFrame::ConvertToHwpxPath(ref string, ref string)`가 `false`를 반환하도록 함으로써 `.hwp` 저장을 유지하고, 기존 `.hwpx` 문서를 한글 COM 오토메이션으로 `.hwp`로 내보내는 Windows 전용 도구.
+* **주요 Entrypoint:**
+  * **WPF GUI / 투명 래퍼 / 업데이트·복구·내보내기 도우미 (`HwpSaveHook.exe`, `.NET Framework 4.8`, x64):** [App.xaml.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/gui/App.xaml.cs)의 `App_Startup`이 인자에 따라 `--export-worker`, `--smoke`, `--apply-update`, `--recover-update`, `--open`(투명 실행), 일반 GUI(`MainWindow`)로 분기함. (단일 EXE에 `core/**/*.cs`를 직접 포함 컴파일하여 분리 DLL 없이 업데이트 복구 가능.)
+  * **개발·진단·릴리스 서명 CLI (`hwp-save-hook`, `.NET 10`, win-x64/win-x86):** [Program.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/launcher/Program.cs) → [LauncherCli.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/launcher/LauncherCli.cs) (`plan`, `launch`, `inspect`, `list`, `export-hwp`, `update-keygen`, `update-sign`, `update-verify`, `--export-worker`).
+  * **네이티브 CLR 프로파일러 (`HwpSaveHookProfiler.dll`, C++17, x86):** [HwpSaveHookProfiler.cpp](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/profiler/HwpSaveHookProfiler.cpp)의 `DllGetClassObject` → `CClassFactory` → `CProfiler` (`ICorProfilerCallback4`).
+  * **보조 파일 형식 검사 스크립트:** [inspect_format.py](file:///d:/twbeatles-repos/HwpLegacySave-clean/tools/inspect_format.py) (Python, 선택적 `olefile` + 표준 `zipfile`).
+* **핵심 모듈 (`private/save-hook/core/`):**
+  * `Inspection`: [HwpBuildInspector.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Inspection/HwpBuildInspector.cs) (외부 의존성 없는 PE/ECMA-335 메타데이터·IL 지문 파서), [SavedFileInspector.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Inspection/SavedFileInspector.cs) (CFB `StgOpenStorage` / ZIP HWPX 판별), [FileIdentity.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Inspection/FileIdentity.cs) (볼륨 시리얼+파일 인덱스 및 SHA-256 동일 파일 판정).
+  * `Discovery`: [HwpInstallations.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Discovery/HwpInstallations.cs) (레지스트리·COM·파일연결·실행중 프로세스·시작메뉴·고정 드라이브 탐색), [HangulProcesses.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Discovery/HangulProcesses.cs) (`CreateToolhelp32Snapshot` 모듈 조사 + ReJIT 로그 기반 실행 중 한글 상태 판정).
+  * `Execution`: [SaveHookLauncher.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Execution/SaveHookLauncher.cs) (해시·구조 게이트, `LaunchPlan`, 세션 뮤텍스 단일 실행/투명 실행), [TransparentRunner.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Execution/TransparentRunner.cs) (`--open` 오케스트레이터), [RejitStatus.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Execution/RejitStatus.cs) (프로파일러 상태 로그 추적·정리), [HwpxExport.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Execution/HwpxExport.cs) (STA 워커 격리 + COM `HWPFrame.HwpObject` 변환 + 임시 파일 검증/게시).
+  * `Platform`: [SaveHookSettings.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Platform/SaveHookSettings.cs) (원자적 설정 파일 I/O), [WindowsIntegration.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Platform/WindowsIntegration.cs) (바탕화면 `.lnk` COM 생성 및 `HKCU\Software\Classes` 파일 연결 래핑/복구/해제).
+  * `Update`: [UpdateManifest.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Update/UpdateManifest.cs) (자체 평면 JSON 파서 + ECDSA P-256 서명·만료 검증), [UpdateInstaller.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Update/UpdateInstaller.cs) (HTTPS 다운로드·재시도·ZIP 안전 해제·도우미 실행), [UpdateTransaction.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Update/UpdateTransaction.cs) (`.hwpsavehook-update` 저널·백업·교체·스모크·롤백·복구).
+* **데이터 저장 방식:** 별도 DB 없음.
+  * 사용자 설정·로그·작업 공간: `%LOCALAPPDATA%\HwpSaveHook\` (`save-mode.txt`, `compatible-mode.txt`, `hwp-path.txt`, `hwp-path-auto.txt`, `hwp-path-detected.txt`, `assoc-backup.txt`, `logs\hwp-*.log`, `exports\<guid>\`, `updates\update-*|recovery-*|result-*.txt`).
+  * 파일 연결: 현재 사용자 레지스트리(`HKCU\Software\Classes\<ProgId>\shell\open\command`, `HKCU\Software\Classes\.hwp`).
+  * 업데이트 트랜잭션 상태: 설치 폴더 내 `.hwpsavehook-update\` 및 `.hwpsavehook-update.lock`.
+* **외부 의존성:** NuGet 외부 런타임 패키지 없음. Windows Win32 API(`kernel32`, `ole32`, `shell32`), WPF/.NET Framework 4.8(GUI), .NET 10(CLI/Tests), MSVC x86 + 벤더링된 CLR 프로파일링 헤더(`profiler/inc/`), GitHub raw/releases HTTPS 엔드포인트, 한컴오피스 COM 서버(`HWPFrame.HwpObject`).
+* **핵심 실행 흐름:**
+  1. **GUI 한글 실행:** `App_Startup` → `MainWindow.Launch_Click` → `Start` → `HwpInstallations.FindPreferred` + `SaveHookLauncher.CreatePlan` → `UpdateTransaction.UseRuntimeFiles` → `SaveHookLauncher.Launch` (`Local\HwpSaveHook.Launch` 뮤텍스 + `COR_PROFILER*` 환경변수) → `Hwp.exe` 내 `CProfiler::Initialize` → `ModuleLoadFinished` → `RequestOnWorker` (`RequestReJIT`) → 첫 저장 시 `GetReJITParameters`(`ldc.i4.0; ret`) → `RejitLog.WaitAsync` / `ObserveCompilation` → UI 상태 표시.
+  2. **바탕화면 바로가기 / 문서 더블클릭(`--open`):** `App_Startup` → `UpdateInstaller.CanRelaunch` 확인 → `RunTransparentAsync` → `TransparentRunner.RunAsync` → `WindowsIntegration.RepairFileAssociation` → `HwpInstallations.ResolveLaunchPath` → (다중 설치 시 `ChooseInstallation`) → `HangulProcesses.WaitForSettledStateForPath` → `UpdateTransaction.UseRuntimeFiles` → `SaveHookLauncher.LaunchTransparent` → `RejitLog.WaitAsync` → 기존 창 전달 확인(`IsForwarded`) 및 임시 로그 삭제 → 종료.
+  3. **HWPX → HWP 내보내기:** `MainWindow.Export_Click` 또는 CLI `export-hwp` → `HwpxExport.ExportAsync` → 작업 폴더+`lease` 생성 → 자식 `--export-worker` 실행(STA) → `ValidatePaths` → `SaveHookLauncher.StartSingleInstance` → COM `HWPFrame.HwpObject.Open` / `GetTextFile("HWP", "")` / `Quit` → `DecodeHwp` → `PublishHwp`(임시 파일 `SavedFileInspector.Inspect` 검증 + `publish-gate` 획득 + `File.Move`) → `response` 기록 → 부모 결과 반환.
+  4. **서명된 자동 업데이트:** `MainWindow.CheckForUpdate` → `UpdateInstaller.Check`(HTTPS `latest.json` + ECDSA P-256 검증) → `InstallUpdate` → `UpdateInstaller.Stage`(ZIP 다운로드·SHA-256 검증) → `LaunchHelper`(임시 복사본 `--apply-update` 실행 + 부모 종료) → `UpdateInstaller.Apply`(부모 종료 대기 + 설치 잠금 + 매니페스트/ZIP 재검증 + 세션 뮤텍스) → `UpdateTransaction.Replace`(백업→저널→교체→`--smoke`→커밋/롤백) → `result-*.txt` 기록 및 재실행.
 
 ---
 
 ## 3. Audit Coverage & Limitations
 
-### 실제로 확인한 모듈
-전문을 직접 읽었다: `App.xaml.cs`, `MainWindow.xaml.cs`, `InstallationChoiceWindow.cs`, `SaveHookLauncher.cs`, `HangulProcesses.cs`, `RejitStatus.cs`, `HwpxExport.cs`, `WindowsIntegration.cs`, `SaveHookSettings.cs`, `HwpInstallations.cs`, `FileIdentity.cs`, `HwpBuildInspector.cs`, `SavedFileInspector.cs`, `UpdateInstaller.cs`, `UpdateTransaction.cs`, `UpdateManifest.cs`, `launcher/Program.cs`, `HwpSaveHookProfiler.cpp`, 두 워크플로, `Build-Local.ps1`, `tools/inspect_format.py`, `updates/latest.json`, 문서 전체(README, `docs/*.md`, `updates/README.md`). 테스트 파일(`launcher.tests/Program.cs`, 2,043줄)은 관련 구간만 읽었다.
-
-### CodeGraph 사용 범위
-- `codegraph_explore`(MCP)로 `UpdateInstaller`·`UpdateTransaction`의 호출 관계와 영향 범위를 확인했다(`UpdateInstaller` 호출자 7곳: `UpdateTransaction`, `App.xaml.cs`, `MainWindow.xaml.cs`, 테스트).
-- 프롬프트 훅이 제공한 CodeGraph 요약(`FileIdentity.Identify` 호출자, `UpdateTransaction` 내부 호출)도 참고했다.
-- 나머지 호출 관계(`RunTransparentAsync` → `LaunchTransparent` → `ValidateTransparentState`, `Apply` → `Replace` 등)는 파일 전문 판독과 `Grep`으로 확인했다. CodeGraph는 보조 수단으로만 썼다.
-
-### 실행한 검증
-모두 비파괴로 진행했다. 테스트는 GUID로 격리한 HKCU 하위 키와 임시 폴더만 쓴다.
-
-1. **자체 테스트 전체:** 번들 SDK(`private/toolchain/dotnet-10.0.404`)로 CLI를 Release 빌드한 뒤 `launcher.tests`를 `--cli` 모드로 실행했다. 결과 **257/257 통과**, 경고 0, 오류 0. 작업 트리의 미커밋 변경을 포함한다.
-2. **실행 중 EXE 교체 실험(ISSUE-002 근거):** 임시 폴더에서 실행 중인 EXE에 `MoveFileEx(MOVEFILE_REPLACE_EXISTING | WRITE_THROUGH)`을 호출했다. 실패했고 `GetLastError = 5`(ERROR_ACCESS_DENIED)였다. 프로세스를 종료한 뒤에는 성공했다.
-3. **막 시작된 한글의 상태 판정 재현(ISSUE-001 근거):** 회사명 "Hancom Test"로 x86 `Hwp.exe`(10초 대기 프로그램)를 임시 폴더에 컴파일해 실행했다. 이미 빌드돼 있던 `dist/win-x64/HwpSaveHook.exe`(이번 세션에서 재빌드하지 않음, 해당 함수는 미커밋 변경과 무관)를 리플렉션으로 로드해 실제 판정 함수를 호출했다.
-   - `HangulProcesses.GetStateForPath(path, 0x06000244)`의 결과는 `SomeUnhooked`였다.
-   - `SaveHookLauncher.ValidateTransparentState(true, SomeUnhooked, null)`는 "한글의 HWP 저장 모드 상태가 바뀌었습니다…" 예외로 거부했다.
-
-### 확인하지 못한 것
-- 실제 한글 실행, 실제 COM 내보내기, 실제 업데이트 다운로드·교체. 사용자 환경에 영향을 줄 수 있어 실행하지 않았다.
-- ISSUE-001의 **실제 타이밍**: 실제 `Hwp.exe`가 시작부터 `request-accepted` 로그를 남기기까지 걸리는 시간은 측정하지 않았다.
-- GUI 상호작용(WPF 창), Windows ARM64 에뮬레이션, 관리자 권한·다중 세션·네트워크 드라이브 설치 조합.
-- GitHub Actions 워크플로 실제 실행(액션 버전 존재 여부 포함), 서명 키 취급.
-- `Build-Local.ps1` 전체(프로파일러 MSVC 빌드, 프로브, GUI 게시)는 다시 실행하지 않았다.
-
-### 분석상의 한계
-- 테스트 하네스가 프레임워크 없이 한 파일에 모여 있다. 개별 테스트 이름은 출력으로 확인했지만 커버리지 수치는 측정하지 않았다.
-- 프로파일러의 CLR 내부 동작은 코드와 로그 계약(`ReJITState: token=… state=…` ↔ `RejitLog.ReadStatus`)의 일치로만 검토했다.
+* **실제 확인한 주요 모듈:**
+  * GUI 전체: `App.xaml`, `App.xaml.cs`, `MainWindow.xaml`, `MainWindow.xaml.cs`, `MainWindow.Launch.cs`, `MainWindow.Scan.cs`, `MainWindow.Documents.cs`, `MainWindow.Update.cs`, `InstallationChoiceWindow.cs`
+  * Core 전체: `SaveHookLauncher.cs`, `TransparentRunner.cs`, `RejitStatus.cs`, `HwpxExport.cs`, `HwpInstallations.cs`, `HangulProcesses.cs`, `HwpBuildInspector.cs`, `SavedFileInspector.cs`, `FileIdentity.cs`, `SaveHookSettings.cs`, `WindowsIntegration.cs`, `UpdateManifest.cs`, `UpdateInstaller.cs`, `UpdateTransaction.cs`
+  * CLI 전체: `Program.cs`, `LauncherCli.cs`, `InstallDiagnostics.cs`, `ExportCommand.cs`, `UpdateCommands.cs`
+  * 네이티브 프로파일러 및 빌드/CI/유틸리티: `HwpSaveHookProfiler.cpp`, `Target.h`, `HwpSaveHookProfiler.def`, `build.ps1`, `InstantiateProbe.cpp`, `build-and-probe.ps1`, `Build-Local.ps1`, `.github/workflows/release.yml`, `.github/workflows/renew-manifest.yml`, `tools/inspect_format.py`
+  * 테스트 코드 검토: `Program.cs`, `TransparentRunnerTests.cs`, `UpdateTransactionTests.cs`, `MaintenanceTests.cs`, `RegressionTests.cs`, `CliTests.cs`, `ConcurrencyTests.cs`
+* **CodeGraph로 분석한 호출 관계:**
+  * `.codegraph/` 인덱스를 활용해 `codegraph_explore` MCP 도구를 6개 영역(GUI, Core Execution, Core Discovery/Inspection, Core Platform/Update, CLI, Native Profiler/Python)에 걸쳐 실행함.
+  * 확인한 핵심 blast radius: `SaveHookLauncher`(16 callers), `RejitStatus`(17 callers), `UpdateManifest`(9 callers), `UpdateInstaller`(8 callers), `HwpxExport`(3 callers), `HangulProcesses`(3 callers), `LogRejitState`(5 callers in C++), `TransparentRunner`(직접 테스트 커버리지 외 GUI 연동 경로 확인).
+* **실행한 테스트 및 런타임 검증:**
+  1. 기존 빌드된 테스트 바이너리 실행: `private/toolchain/dotnet-10.0.404/dotnet.exe private/save-hook/launcher.tests/bin/Release/net10.0-windows/hwp-save-hook-tests.dll --cli ...` → **287/288 통과, 1 실패** (`FAIL update: the current process alone is not another launcher`, 원인 분석 완료 → `[ISSUE-006]`).
+  2. 배포 바이너리 스모크 검사: `private/save-hook/dist/win-x64/HwpSaveHook.exe --smoke` → **종료 코드 0** (단, 해당 로컬 `dist` 산출물은 `3913b5a` 리팩터링 이전 빌드임을 리플렉션으로 확인).
+  3. `.NET Framework 4.8` 런타임 검증(Windows PowerShell 5.1, CLR `4.0.30319.42000`):
+     * `InstallationChoiceWindow`를 스레드풀 MTA 스레드에서 생성 → `System.InvalidOperationException: 많은 UI 구성 요소에서 호출 스레드가 필요하므로 해당 스레드는 STA여야 합니다.` 직접 재현 (`[ISSUE-001]` 확정).
+     * `UpdateInstaller.PruneStaging`을 `.NET Framework 4.8` + Windows 11 NTFS에서 실행 → 만료된 스테이징 폴더(`lease` 및 `package.zip` 포함) 정상 삭제 확인(초기 가설 반증 완료).
+* **확인하지 못한 환경/외부 서비스:**
+  * 실제 한글(`Hwp.exe` 2018/2020/2022/2024) 설치본 대상 실기 저장 및 COM 오토메이션(`HWPFrame.HwpObject`) 호출은 실행하지 않음.
+  * 실제 GitHub 원격 업데이트 엔드포인트 다운로드 및 외부 네트워크 환경은 호출하지 않음.
+  * Windows 10 1903 미만, Windows ARM64, 비-NTFS(FAT32/SMB 리다이렉션 프로필) 환경은 직접 실행하지 못함.
+* **CodeGraph 또는 분석상의 한계:**
+  * CodeGraph는 일부 대형 파일의 심볼을 요약/생략하므로, 모든 프로덕션 소스 파일의 전문을 `read_file`로 보완 열람하여 누락을 제거함.
+  * C++ 프로파일러의 멀티스레드 CLR 셧다운 경합(`[ISSUE-002]`)은 실제 CLR 호스트 프로세스에서의 타이밍 재현 없이 정적 분석과 CLR 프로파일링 규격으로 판정함.
 
 ---
 
 ## 4. High-Risk Issues
 
-### [ISSUE-001] 여러 문서를 동시에 열면 두 번째 이후 런처가 방금 시작된 한글을 "미적용"으로 오판한다
+### [ISSUE-001] 투명 실행(`--open`)에서 다중 한글 설치 선택 창 호출 시 STA 스레드 위반으로 실행 실패
 
-- **위치:**
-  - [gui/App.xaml.cs](private/save-hook/gui/App.xaml.cs) `RunTransparentAsync` (210–247행: 최초 상태 조회, 경고, `UseRuntimeFiles` → `LaunchTransparent`; 251–263행: 사후 확인)
-  - [core/Execution/SaveHookLauncher.cs](private/save-hook/core/Execution/SaveHookLauncher.cs) `LaunchTransparent`(365–375행), `ValidateTransparentState`(377–385행)
-  - [core/Discovery/HangulProcesses.cs](private/save-hook/core/Discovery/HangulProcesses.cs) `GetState`(80–134행)
-- **우선순위:** Medium
-- **신뢰도:** Likely. 판정 로직은 실행으로 재현했고, 실제 한글에서의 타이밍은 재현하지 못했다.
-- **문제:**
-  `GetState`는 프로파일러 모듈이 없는 `Hwp.exe`를 `unhooked`로, 모듈은 있으나 ReJIT 로그가 아직 없는 프로세스를 `unknown`으로 분류한다(109–122행). "다른 런처가 방금 프로파일러를 붙여 시작했고 아직 CLR이나 ReJIT 요청 전인 한글"도 같은 분류에 들어간다. 실행 직후 수백 ms~수 초 동안은 "시작 메뉴로 연 훅 없는 한글"과 구분되지 않는다.
-- **발생 조건:**
-  한글이 꺼져 있고 더블클릭 연동이 켜진 상태에서 문서 2개 이상을 거의 동시에 연다. 예를 들어 탐색기에서 여러 `.hwp`를 선택하고 Enter를 누르면, 탐색기는 `%1` 동사를 파일마다 별도 프로세스로 실행한다. 빠르게 연속으로 더블클릭해도 같다.
-  - 런처 A와 B가 함께 시작한다. 둘 다 최초 상태(210행)를 `None`으로 읽는다.
-  - A가 설치 잠금(`UseRuntimeFiles`)과 `Local\HwpSaveHook.Launch` 뮤텍스를 잡고 `Process.Start`로 한글 #1을 띄운 뒤 곧바로 둘 다 놓는다.
-  - B는 설치 잠금을 100ms 간격으로 재시도하다(`OpenExclusive`) 곧바로 잡는다. 이어 `beforeStart`에서 상태를 다시 읽는다. 이때 한글 #1은 생긴 지 수십~백 ms라 프로파일러 DLL이 아직 로드되지 않았으므로 `SomeUnhooked`가 나온다. 스냅샷이 실패하면 `Unknown`이 나온다.
-  - `approvedUnverifiedState`가 `null`이므로 `ValidateTransparentState`가 `HangulAlreadyRunningException`을 던진다. 이 예외는 279행의 일반 catch로 가서 "한글을 실행하지 못했습니다. 한글의 HWP 저장 모드 상태가 바뀌었습니다…"를 표시한다. **B의 문서는 열리지 않는다.**
-  - B가 조금 늦어 최초 조회(210행)에서 전이 상태를 보면 "HWP 저장 모드를 적용하지 못했습니다 … 그래도 문서를 열까요?"(기본값 아니요)가 뜬다. 사용자가 기본값을 고르면 역시 열리지 않는다.
-  - B가 진행하더라도 사후 확인(255–263행)에서 한글 #1이 아직 `Unknown`이면 "적용했는지 확인할 수 없습니다" 허위 경고와 함께 종료 코드 5를 반환한다.
-- **영향:**
-  여러 문서를 한 번에 여는 흔한 동작에서 첫 문서만 열리고 나머지는 오류나 경고로 거부된다. 저장 형식이나 데이터에는 영향이 없다. 사용자가 다시 더블클릭하면 열린다. 다만 "훅 없는 한글"이라는 잘못된 안내가 사용자를 혼란스럽게 하고 경고에 대한 신뢰를 떨어뜨린다.
-- **근거:**
-  - 코드 흐름: B의 `beforeStart` 재검증은 A가 잠금을 놓은 직후 실행되도록 직렬화돼 있다. 그래서 두 런처의 임계 구역이 겹치면 B는 "생성 직후의 한글 #1"을 관찰하게 된다.
-  - 실행 재현(§3-3): 프로파일러 없는 `Hwp.exe`는 `SomeUnhooked`로 판정되고 `ValidateTransparentState(true, SomeUnhooked, null)`가 거부된다.
-  - 설계 의도와의 불일치: 테스트 주석(`launcher.tests/Program.cs` 677–678행)은 "동시 더블클릭 등"에서 두 번째 실행도 프로파일러를 붙여 진행해야 한다고 적는다. 그런데 이 테스트는 `beforeStart` 없이 `LaunchTransparentCore`를 직접 호출해 상태 재검증을 우회한다. 운영 경로인 `LaunchTransparent`는 항상 재검증을 붙인다.
-- **반증 확인:**
-  - `RunningHangulState.Pending`(요청 접수)은 허용된다. 그러나 `request-accepted`가 기록되기 전에는 `Pending`이 될 수 없다.
-  - `UseRuntimeFiles`(3초)와 뮤텍스(5초) 대기는 직렬화만 하고 상태가 안정되기를 기다리지 않는다. 오히려 B가 A 직후에 상태를 읽게 만든다.
-  - `HasModule`의 5회 재시도(50ms)는 스냅샷 실패만 다루고, 모듈 미로드는 다루지 않는다.
-  - 수동 검증표(`docs/MANUAL-VERIFICATION.md` §1)는 "한글을 켠 채" 순차 더블클릭만 다루고 동시 열기는 다루지 않는다.
-  - 결과가 "열지 않음"이라 데이터는 안전하다. 그래서 High가 아닌 Medium으로 둔다.
-- **호출/영향 범위:**
-  `App.RunTransparentAsync` → `HangulProcesses.GetStateForPath` → `GetState` → `HasModule` / `RejitLog.ReadRunning`, 그리고 `UpdateTransaction.UseRuntimeFiles` → `SaveHookLauncher.LaunchTransparent` → `LaunchTransparentCore(beforeStart)` → `ValidateTransparentState`. 영향은 바로가기·더블클릭(`--open`) 경로에 한정된다. GUI `[한글 열기]`와 CLI `launch`는 한글이 실행 중이면 `StartSingleInstance`로 일관되게 거부하므로 해당하지 않는다.
-- **권장 수정 방향:**
-  - "최근에 시작된(예: `StartTime` 10초 이내) 한글이 있고, 그 프로세스가 프로파일러 환경으로 시작됐을 가능성"을 전이 상태로 구분한다.
-  - 가장 단순한 방법은 `beforeStart` 안에서 결정적 상태(`Pending`/`AllHooked`/확정 `Failed`)가 나올 때까지 짧게 폴링하는 것이다(예: 최대 5초, 200ms 간격).
-  - 또는 런처가 자식 PID와 시작 시각을 `%LOCALAPPDATA%\HwpSaveHook`에 짧게 기록한다. 다른 런처는 그 PID의 `NotObserved`·모듈 미로드를 `Pending`으로 취급한다.
-  - 사후 확인(251–263행)도 같은 기준으로 맞춘다.
-- **필요한 회귀 테스트:**
-  - 가짜 `Hwp.exe`(회사명 Hancom, x86, 대기)를 띄운 직후 `LaunchTransparent`(beforeStart 포함)를 호출한다. 처음 N초 안에는 거부하지 않고 대기하는지, 그 뒤 해당 PID의 `ReJITState … request-accepted` 줄을 로그 폴더에 쓰면 진행하는지 확인한다.
-  - 모듈 없는 오래된(시작 후 N초 초과) 가짜 `Hwp.exe`는 여전히 `SomeUnhooked`로 거부되는지 확인한다(기존 보호 유지).
+* **위치:** [TransparentRunner.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Execution/TransparentRunner.cs#L52-L74) (`TransparentRunner.RunAsync`), [App.xaml.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/gui/App.xaml.cs#L162-L169) (`WpfTransparentInteraction.ChooseInstallation`)
+* **우선순위:** High
+* **신뢰도:** Confirmed
+* **문제:** `TransparentRunner.RunAsync` 내부에서 `RepairAssociation`과 `ResolveLaunchAsync`를 `.ConfigureAwait(false)`로 대기한 직후, 스레드풀(MTA) 스레드 상에서 `interaction.ChooseInstallation(launch.Choices)`를 호출한다. 그러나 WPF 구현체 `WpfTransparentInteraction.ChooseInstallation`은 UI(STA) 스레드로 마샬링하지 않고 직접 WPF `Window` 파생 클래스인 `new InstallationChoiceWindow(choices)`를 생성한다. WPF `Window`는 STA 스레드에서만 생성 가능하므로 즉시 `InvalidOperationException`이 발생한다.
+* **발생 조건:**
+  1. PC에 한글 실행 파일(`Hwp.exe`)이 2개 이상 설치되어 있음(예: 한글 2020 + 한글 2022).
+  2. 사용자가 아직 경로를 직접 지정(`hwp-path.txt`)하거나 `[자동 선택]`(`hwp-path-auto.txt`)을 저장하지 않음.
+  3. 바탕화면 바로가기 또는 탐색기 문서 더블클릭(`HwpSaveHook.exe --open ...`)으로 실행함.
+* **영향:** 문서화된 핵심 사용자 흐름("바로가기·문서 더블클릭에서는 선택 창을 띄웁니다")이 100% 실패한다. `TransparentRunner.RunAsync`의 `catch (Exception error)`(L162)가 예외를 잡아 `"한글을 실행하지 못했습니다.\n많은 UI 구성 요소에서 호출 스레드가 필요하므로 해당 스레드는 STA여야 합니다."` 오류 대화상자를 띄우고 종료 코드 1로 종료한다.
+* **근거:**
+  * `TransparentRunner.cs:58`: `await Task.Run(ops.RepairAssociation, cancellationToken).ConfigureAwait(false);`
+  * `TransparentRunner.cs:65`: `var launch = await ops.ResolveLaunchAsync(cancellationToken).ConfigureAwait(false);`
+  * `TransparentRunner.cs:69`: `(bool confirmed, string? selected) = interaction.ChooseInstallation(launch.Choices);`
+  * `App.xaml.cs:164-169`: `var choice = new InstallationChoiceWindow(choices);` (UI `Dispatcher.Invoke` 없음)
+  * `.NET Framework 4.8` 런타임에서 스레드풀(`Task.Run`) 내 `InstallationChoiceWindow` 생성 실행 결과: `System.InvalidOperationException: 많은 UI 구성 요소에서 호출 스레드가 필요하므로 해당 스레드는 STA여야 합니다.` 직접 재현됨.
+* **반증 확인:**
+  * `App_Startup`이 STA 스레드에서 시작하고 `RunTransparentAsync`(L190)는 `ConfigureAwait(false)`를 쓰지 않지만, `TransparentRunner.RunAsync` 내부의 `await Task.Run(...).ConfigureAwait(false)` 및 `HwpInstallations.InspectWithTimeoutAsync` 내부의 `Task.Run` + `ConfigureAwait(false)`가 완료된 뒤 연속 실행은 `SynchronizationContext`를 복원하지 않으므로 L69는 스레드풀 MTA 스레드에서 실행된다.
+  * `App.xaml.cs`의 `--smoke` 검사는 `App_Startup`의 UI 스레드에서 `new InstallationChoiceWindow(...)`를 직접 호출하고, `TransparentRunnerTests.cs`는 WPF `Window`를 만들지 않는 `StubInteraction`을 사용하므로 기존 테스트는 이 버그를 탐지하지 못한다.
+  * 참고로 `ConfirmNormalMode`와 `ConfirmUnverifiedRunning`은 Win32 `MessageBox.Show`를 호출해 MTA 스레드에서도 예외 없이 표시되지만, `ChooseInstallation`은 WPF `Window`이므로 예외를 피할 수 없다.
+* **호출/영향 범위:** `App.App_Startup` → `App.RunTransparentAsync` → `TransparentRunner.RunAsync` → `WpfTransparentInteraction.ChooseInstallation` → `InstallationChoiceWindow`. 모든 `--open` 경로(바탕화면 바로가기 및 `.hwp`/`.hwpx`/`.hwt`/`.hwtx`/`.hml`/`.owpml` 더블클릭)에 영향.
+* **권장 수정 방향:** `WpfTransparentInteraction`의 `ChooseInstallation`(및 일관성·포커스 관리를 위해 `ConfirmNormalMode`/`ConfirmUnverifiedRunning` 포함)이 `Application.Current.Dispatcher.Invoke(...)`를 통해 WPF UI(STA) 스레드에서 창/대화상자를 띄우도록 마샬링한다.
+* **필요한 회귀 테스트:** `.NET Framework 4.8` WPF 환경(또는 `Dispatcher`를 가진 STA 스레드)에서 `TransparentRunner.RunAsync`에 실제 `WpfTransparentInteraction` 또는 `Thread.CurrentThread.GetApartmentState() == ApartmentState.STA`를 단언하는 구현체를 연결하고, `Choices.Count >= 2`일 때 `ChooseInstallation`이 예외 없이 STA 스레드에서 호출되는지 검증한다.
 
-### [ISSUE-002] 같은 설치 폴더의 다른 런처 창이 열려 있으면 자동 업데이트가 매번 롤백된다
+---
 
-- **위치:**
-  - [core/Update/UpdateInstaller.cs](private/save-hook/core/Update/UpdateInstaller.cs) `Apply`(248–310행; 279행 `StartSingleInstance`는 한글 실행 여부만 검사)
-  - [core/Update/UpdateTransaction.cs](private/save-hook/core/Update/UpdateTransaction.cs) `Replace`(80–106행: 런처 EXE를 마지막에 `MoveFileEx`로 교체; 119–131행: 실패 시 `Recover`)
-  - [gui/MainWindow.xaml.cs](private/save-hook/gui/MainWindow.xaml.cs) `InstallUpdate`(429–460행)
-- **우선순위:** Low
-- **신뢰도:** Confirmed. OS 동작은 실험으로, 코드 경로는 판독으로 확인했다.
-- **문제:**
-  업데이트 도우미는 시작한 런처의 종료만 기다린다(`WaitForParent`). 같은 `HwpSaveHook.exe`로 떠 있는 다른 프로세스는 확인하지 않는다. 예를 들어 두 번째 런처 창, 또는 `--open`이 띄운 선택 창·확인 대화상자가 떠 있는 경우다. 이때 `MoveFileEx(…, REPLACE_EXISTING)`이 실행 중인 EXE를 덮어쓰지 못해 ERROR_ACCESS_DENIED(5)로 실패한다.
-- **발생 조건:** [설치]를 누를 때 같은 설치 폴더의 런처 프로세스가 하나라도 더 살아 있다.
-- **영향:**
-  설정·프로파일러 DLL이 먼저 교체됐다가 롤백된다(롤백은 정상 동작한다). 결과는 `rolled-back`이고 다음 시작 때 "업데이트를 완료하지 못했습니다. 이전 설치를 유지했습니다. 액세스가 거부되었습니다."가 표시된다. 원인(다른 창)은 안내하지 않는다. 사용자가 그 창을 닫지 않는 한 같은 실패가 되풀이되고 다운로드도 매번 반복된다. 데이터 손상은 없다.
-- **근거:**
-  - 실험(§3-2): 실행 중 EXE에 대한 `MoveFileEx(0x09)`는 실패(오류 5), 종료 후에는 성공.
-  - 코드: `Replace`의 `entries`는 런처 EXE를 마지막에 둔다(82행). 따라서 다른 파일은 교체된 뒤 EXE 단계에서 `Win32Exception`이 나고, `IsFileFailure`로 잡혀 `Recover`가 실행된다.
-- **반증 확인:**
-  - `Apply`의 `SameFileContents`(273행)는 설치 EXE의 내용만 비교한다.
-  - `UseRuntimeFiles`의 설치 잠금은 다른 런처가 한글을 *시작하는 순간*만 막는다. 창이 열려 있는 상태는 막지 않는다.
-  - GUI의 `InstallUpdate`도 `IsHangulRunningInSession`만 확인한다.
-  - 롤백 자체는 테스트(`--self-interrupt-update` 등)와 코드상 정상이므로 우선순위는 Low다.
-- **호출/영향 범위:** `MainWindow.InstallUpdate` → `UpdateInstaller.Stage` → `LaunchHelper` → [도우미] `App.ApplyUpdate` → `UpdateInstaller.Apply` → `UpdateTransaction.Replace` → `Move` → `Recover`.
-- **권장 수정 방향:**
-  - `InstallUpdate`에서 다운로드 전에, 같은 경로의 `HwpSaveHook.exe` 프로세스(`TryGetProcessPath` + `FileIdentity.SameFile`, 자기 자신 제외)가 있는지 확인하고 "다른 런처 창을 닫으세요"라고 안내한다.
-  - 도우미 `Apply`에서도 교체 직전에 같은 검사를 하고, 걸리면 `failed`(파일 미변경)로 끝낸다. 그러면 기존 "변경 전 실패 → 이전 런처 재실행" 경로를 탄다.
-  - `Win32Exception(5)`이 EXE 단계에서 나면 원인 문구를 구체화한다.
-- **필요한 회귀 테스트:**
-  임시 설치 폴더에서 `HwpSaveHook.exe`(테스트용 대기 EXE)를 실행해 둔 채 `UpdateInstaller.ReplaceFiles`를 호출한다. (a) 현재: `rolled-back`이고 모든 파일 해시가 이전과 같은지. (b) 수정 후: 교체 전에 `failed`로 끝나고 파일이 하나도 바뀌지 않는지, 안내 문구에 "다른 런처"가 포함되는지 확인한다.
+### [ISSUE-002] 네이티브 C++ 프로파일러의 `Shutdown()`과 ReJIT 워커 스레드(`RequestOnWorker`) 간 종료 경합
 
-> High-Risk 절에는 이 두 건만 남겼다. Critical·High 등급에 해당하는 문제는 찾지 못했다. 아래 후보는 반증돼 제외했다.
+* **위치:** [HwpSaveHookProfiler.cpp](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/profiler/HwpSaveHookProfiler.cpp#L117) (`~CProfiler`), [L180-L215](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/profiler/HwpSaveHookProfiler.cpp#L180-L215) (`Shutdown`, `ModuleLoadFinished`), [L451-L475](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/profiler/HwpSaveHookProfiler.cpp#L451-L475) (`RequestOnWorker`)
+* **우선순위:** High
+* **신뢰도:** Likely
+* **문제:** `ModuleLoadFinished`는 `AddRef()` 후 분리된 워커 스레드(`RequestOnWorker`)를 생성하고 스레드 핸들을 즉시 닫는다(`CloseHandle`). 이후 프로세스 종료 시 CLR이 호출하는 `Shutdown()`은 `m_targetModule.store(0)`만 기록하고 즉시 `S_OK`를 반환한다. `RequestOnWorker`가 `m_targetModule.load()`(L454)를 통과한 뒤 `Shutdown()`이 실행·반환되면, 워커 스레드는 CLR 프로파일링 규격상 이미 무효화된 `ICorProfilerInfo4* m_info`에 대해 `InitializeCurrentThread()`(L459) 및 `RequestReJIT()`(L462)를 호출하게 되며, 마지막 참조 해제 시 `~CProfiler()`(L117)도 `Shutdown()` 이후에 `m_info->Release()`를 호출한다.
+* **발생 조건:** 한글이 이미 실행 중인 상태에서 사용자가 탐색기의 `.hwp`/`.hwpx` 문서를 더블클릭할 때마다 `--open`은 프로파일러가 부착된 두 번째 `Hwp.exe`를 실행한다. 이 자식 `Hwp.exe`는 `Hwp.exe` 모듈을 로드해 `ModuleLoadFinished` → `RequestOnWorker` 스레드를 띄운 직후(약 0.3초 이내), 기존 창에 문서를 전달하고 곧바로 종료(`Shutdown()`)한다.
+* **영향:** 종료 중인 `Hwp.exe` 프로세스에서 무효화된 CLR 내부 인터페이스 포인터 역참조로 인한 액세스 위반(Access Violation) 크래시, Windows 오류 보고(WER) 팝업, 또는 비정상 종료 코드 발생 가능성이 있다. (이미 기존 창에 문서를 넘긴 뒤 종료하는 경로이므로 문서 자체 손상 가능성은 낮으나 런타임 안정성을 해친다.)
+* **근거:**
+  * `HwpSaveHookProfiler.cpp:180-185`: `Shutdown()`에 워커 스레드 동기화나 `m_info` 안전 해제 로직 없음.
+  * `HwpSaveHookProfiler.cpp:200-205`: `CreateThread` 반환 핸들을 즉시 `CloseHandle`해 추적 수단 없음.
+  * `HwpSaveHookProfiler.cpp:454-473`: `m_targetModule.load()`와 `info->InitializeCurrentThread()` / `info->RequestReJIT()` 사이에 종료 차단 락/상태 전이가 없음.
+* **반증 확인:**
+  * `m_targetModule`은 `std::atomic`이지만, `load()` 이후 `m_info` 호출 시점까지의 구간을 보호하지 못한다(TOCTOU).
+  * `AddRef()`/`Release()`는 `CProfiler` 객체 자체의 메모리 수명만 연장할 뿐, CLR이 `Shutdown()` 반환 이후 `ICorProfilerInfo4` 구현 객체와 내부 런타임 상태를 해제하는 것을 막지 못한다.
+* **호출/영향 범위:** `HwpSaveHookProfiler.dll`의 `CProfiler::ModuleLoadFinished` → `CProfiler::RequestOnWorker` ↔ CLR `CProfiler::Shutdown` / `~CProfiler`. 프로파일러가 부착되는 모든 `Hwp.exe` 실행(특히 반복 발생하는 `--open` 문서 전달 실행)에 영향.
+* **권장 수정 방향:**
+  * `std::atomic<bool> m_shuttingDown`과 상태 머신(또는 워커 스레드 시작/종료 시 `Shutdown()`이 `RequestReJIT` 호출 전 진입을 차단하도록)을 도입한다.
+  * 주의: `RequestReJIT()` 내부가 런타임 일시 중지 락을 기다리는 도중 `Shutdown()`이 워커 스레드를 무조건 무한 `WaitForSingleObject`하면 교착(deadlock) 위험이 있으므로, `Shutdown()`에서 `m_shuttingDown = true` 설정 후 워커가 `RequestReJIT` 호출 직전인지 확인하고, `m_info` 해제는 `Shutdown()` 직전/직후 안전한 소유권 프로토콜(예: `RequestOnWorker`가 이미 종료됐을 때만 `Shutdown()`에서 `m_info->Release()` 수행, 또는 프로파일러 종료 이벤트 시그널)로 처리한다.
+* **필요한 회귀 테스트:** x86 테스트 대상 관리 EXE(`Hwp.exe` 이름으로 복사)를 프로파일러 부착 상태로 시작해 `ModuleLoadFinished` 직후 즉시 `Environment.Exit(0)` / 정상 `Main` 종료를 수백 회 반복 실행해 액세스 위반(exit code `0xC0000005`)이나 행(hang)이 발생하지 않는지 스트레스 테스트한다.
 
-**반증돼 제외한 주요 후보**
+---
 
-| 후보 | 제외 이유 |
-|---|---|
-| 업데이트 중단 시 설치 파손 | 저널을 기록한 뒤 이동한다. 롤백은 `incoming`에 남은 파일을 건너뛰고 백업을 `restore.tmp` → `MoveFileEx`로 멱등 복원한다. 런처 EXE는 교체는 마지막, 복원도 마지막(레거시 Core DLL은 그 뒤)이다. 중단·재시도 테스트가 통과했다. |
-| 스모크 검사가 설치 잠금과 교착 | `--smoke`는 `CanRelaunch`·잠금보다 먼저 분기한다(`App_Startup` 27–46행). |
-| HWPX 내보내기가 기존 파일 덮어쓰기 | 출력 존재 시 거부하고, 최종 `File.Move`는 덮어쓰기 없이 같은 폴더에서 이름만 바꾼다. 취소·시간 초과와 게시의 경합은 `publish-gate` 파일의 `CreateNew`로 한쪽만 이긴다. |
-| 파일 연결 해제가 다른 앱 설정을 지움 | 현재 값이 래퍼일 때만 복원·삭제하고, 확장자 기본값은 자신이 쓴 ProgId일 때만 지운다(`DeleteOwnedDefault`). |
-| 설정 쓰기 중 손상 | 임시 파일 → `File.Replace`/`File.Move`로 원자적 교체, 읽기는 공유 위반을 4회 재시도한다. |
-| 업데이트 ZIP 경로 탈출·폭탄 | 구성요소 검증, 루트 접두 확인, 항목 64개·총량 제한, 항목 길이 불일치 거부, 교체 시 재파싱 지점 거부. |
-| 매니페스트 위조·다운그레이드 | 정규화 페이로드에 대한 P-256 서명, 서명 후 값 재검증, 버전은 현재보다 커야 하고, 만료도 검사한다. 리디렉션 후 HTTPS를 확인한다. |
-| 프로파일러가 다른 빌드·프로세스에 작용 | 실행 파일 이름, 모듈 경로, MVID·토큰(verified) 또는 런처가 넘긴 토큰(compatible)이 모두 맞아야 ReJIT한다. 상속받은 다른 프로세스에서는 이벤트 마스크 없이 아무것도 하지 않는다. |
+### [ISSUE-003] 업데이트 복구 도우미 시작(`LaunchRecoveryHelper`) 시 `.config` 파일 누락으로 자동 복구가 차단됨
+
+* **위치:** [UpdateInstaller.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Update/UpdateInstaller.cs#L402-L429) (`LaunchRecoveryHelper`), [App.xaml.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/gui/App.xaml.cs#L56-L72) (`App_Startup`)
+* **우선순위:** Medium
+* **신뢰도:** Confirmed
+* **문제:** 일반 업데이트용 `LaunchHelper`(L228-229)는 `if (File.Exists(config)) File.Copy(config, helper + ".config");`로 `.config` 파일 존재 여부를 검사한 뒤 복사한다. 반면 중단된 업데이트를 복구하기 위해 호출되는 `LaunchRecoveryHelper`(L412)는 존재 검사 없이 `File.Copy(launcher + ".config", helper + ".config");`를 무조건 실행한다.
+* **발생 조건:** 업데이트 교체 중 또는 중단 직후 설치 폴더에서 `HwpSaveHook.exe.config`가 누락된 상태(예: `.config` 교체/롤백 중 중단, 백신 격리, 사용자가 `.config`만 누락한 구버전에서의 업데이트 중단)에서 사용자가 `HwpSaveHook.exe`를 다시 실행해 자동 복구를 시도할 때.
+* **영향:** `.NET Framework 4.8` 실행 파일인 `HwpSaveHook.exe`는 `.config` 없이도 정상 기동되어 복구 분기(`!UpdateInstaller.CanRelaunch(...)`)까지 진입하고 `.hwpsavehook-update\backup\`에 원본 `.config` 백업도 존재하지만, `LaunchRecoveryHelper`가 `FileNotFoundException`을 던져 자동 복구가 전면 실패한다. 사용자는 `"중단된 업데이트를 복구하지 못했습니다."` 오류만 보고 런처를 열 수 없게 된다.
+* **근거:**
+  * `UpdateInstaller.cs:228-229` (`LaunchHelper`): `if (File.Exists(config)) File.Copy(config, helper + ".config");`
+  * `UpdateInstaller.cs:412` (`LaunchRecoveryHelper`): `File.Copy(launcher + ".config", helper + ".config");` (조건 검사 없음)
+  * [RegressionTests.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/launcher.tests/RegressionTests.cs#L75-L82)에서 `"exe without config"` 픽스처로 `LaunchRecoveryHelper`를 호출할 때 `IOException`(`FileNotFoundException`)이 발생하는 것이 직접 확인됨.
+* **반증 확인:** `UpdateTransaction.Replace`에서 `HwpSaveHook.exe`는 마지막에 이동되지만 `HwpSaveHook.exe.config`는 그보다 먼저 교체된다. 교체·롤백 중단이나 외부 간섭으로 `.config`만 없을 때 `App_Startup`은 `LaunchRecoveryHelper` 외에 다른 자동 복구 진입 경로가 없다.
+* **호출/영향 범위:** `App.App_Startup` → `UpdateInstaller.LaunchRecoveryHelper`. 중단된 업데이트 이후 런처 재실행 및 `--open` 복구 경로 전체.
+* **권장 수정 방향:** `LaunchRecoveryHelper` L412를 `LaunchHelper`와 동일하게 `string config = launcher + ".config"; if (File.Exists(config)) File.Copy(config, helper + ".config");`로 변경한다. (`RegressionTests.cs`의 "시작 실패 시 폴더 정리" 테스트는 누락된 `.config` 대신 존재하지 않는 `launcher` 경로 등 실제 시작 불가 조건으로 분리한다.)
+* **필요한 회귀 테스트:** 설치 폴더에 `HwpSaveHook.exe`와 미완료 `.hwpsavehook-update` 저널·백업(원본 `HwpSaveHook.exe.config` 포함)이 있고 `HwpSaveHook.exe.config`만 삭제된 상태에서 `LaunchRecoveryHelper` 호출 시 도우미가 정상 생성·실행되어 `HwpSaveHook.exe.config`까지 복원되는지 검증한다.
+
+---
+
+### [ISSUE-004] 다른 창에서 `compatible-mode` 변경 후 창 활성화 시 `_plan`이 갱신되지 않아 모드 불일치 발생
+
+* **위치:** [MainWindow.Launch.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/gui/MainWindow.Launch.cs#L26-L56) (`Launch_Click`, `RefreshMode`), [L117-L157](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/gui/MainWindow.Launch.cs#L117-L157) (`Start`), [MainWindow.xaml.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/gui/MainWindow.xaml.cs#L59-L66) (`Activated`)
+* **우선순위:** Medium
+* **신뢰도:** Confirmed
+* **문제:** `MainWindow`가 다시 활성화(`Activated`)될 때 호출되는 `RefreshMode()`는 `SaveHookSettings.ReadCompatibleEnabled()`로 `_allowCompatible`과 `CompatSwitch.IsChecked`를 갱신하지만, 현재 표시 중인 `_plan`과 `BuildStatus`를 재계산하지 않는다. 또한 `Start()`(L125-136)는 `save-mode.txt`와 `hwp-path.txt`의 외부 변경은 감지해 실행을 중단하지만 `compatible-mode.txt`의 변경은 검사하지 않는다.
+* **발생 조건:**
+  1. 검증되지 않은 호환 빌드(예: 한글 2024)가 선택된 상태로 런처 창 A를 열어둠(`CompatSwitch = OFF`, `_plan.Hooked = false`).
+  2. 런처 창 B(또는 설정 파일)에서 **"검증되지 않은 한글 버전에도 시도"**를 ON으로 변경함.
+  3. 창 A로 돌아오면(`Activated`) `CompatSwitch`는 ON으로 바뀌지만 `_plan.Hooked`는 `false`, 버튼은 `일반 모드로 열기` 상태로 유지됨.
+  4. 사용자가 창 A에서 실행 버튼을 누르면 `Launch_Click`이 `Start(_useHook && _plan?.Hooked == true)` → `Start(false)`를 호출하여 `forceNormal: true`로 한글을 **일반 모드(비후킹)**로 실행함.
+* **영향:** GUI 상에서 `HWP 저장 유지`와 `검증되지 않은 한글 버전에도 시도`가 모두 ON으로 보이는 상태에서 한글이 비후킹 일반 모드로 실행되어, 사용자가 HWP 저장이 적용된 것으로 착각하고 문서를 HWPX로 저장할 위험이 있다. (반대 방향인 ON → OFF 변경 시에는 `Start(true)` 내부의 `CreatePlan`이 `plan.Hooked == false`를 산출해 L151에서 실행을 안전하게 중단함.)
+* **근거:**
+  * `MainWindow.Launch.cs:48-49`: `_allowCompatible = SaveHookSettings.ReadCompatibleEnabled(); CompatSwitch.IsChecked = _allowCompatible;` (`_isUpdatingUi = true` 상태이므로 `CompatChanged`가 호출되지 않고 `_plan` 미갱신)
+  * `MainWindow.Launch.cs:28`: `await Start(_useHook && _plan?.Hooked == true);`
+  * `MainWindow.Launch.cs:127-135`: `Start()` 내부에서 `ReadHookEnabled()`와 `ReadSelectedPathRaw()`만 재조회하고 `ReadCompatibleEnabled()`는 조회하지 않음.
+* **반증 확인:** `UpdateButtons()`는 `RefreshMode()` 끝에서 호출되지만 `_plan.Hooked` 자체가 `false`로 남아 있으므로 버튼 라벨은 `"일반 모드로 열기"`로 유지되며, `Start()` 내부에서도 `useHook == false`로 전달되어 `forceNormal: true`로 `CreatePlan`을 호출하므로 어떤 가드도 이 불일치를 차단하지 못한다.
+* **호출/영향 범위:** `MainWindow.Activated` → `MainWindow.RefreshMode` → `MainWindow.Launch_Click` → `MainWindow.Start`. 호환(실험) 모드를 사용하는 다중 창 시나리오에 영향.
+* **권장 수정 방향:**
+  1. `RefreshMode()`에서 `_allowCompatible` 값이 이전과 달라졌고 `_plan is not null`이면 비동기 재평가(`CreatePlan` + `BuildStatus` + `UpdateButtons`)를 트리거한다.
+  2. `Start()` 내부 검증 블록(L125-136)에서도 `SaveHookSettings.ReadCompatibleEnabled()`를 재조회해 `expectedCompatible`과 다르면 `RefreshMode()` 후 재확인을 요청하도록 `save-mode.txt`와 동일한 안전 경계를 적용한다.
+* **필요한 회귀 테스트:** `compatible-mode.txt`를 외부에서 `"off"` → `"on"`(및 `"on"` → `"off"`)로 변경한 뒤 창 활성화 및 시작 시 `_plan.Hooked`와 실제 실행 모드가 설정 파일과 항상 일치하는지 검증한다.
+
+---
+
+### [ISSUE-005] 다중 문서 동시 열기 시 설치 폴더 잠금(`.hwpsavehook-update.lock`) 3초 경합 시 재시도 없이 실패
+
+* **위치:** [UpdateTransaction.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Update/UpdateTransaction.cs#L26-L68) (`OpenExclusive`, `UseRuntimeFiles`, `AcquireRuntimeLock`), [TransparentRunner.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Execution/TransparentRunner.cs#L122-L134) (`RunAsync`)
+* **우선순위:** Medium
+* **신뢰도:** Likely
+* **문제:** 투명 실행(`--open`)은 `UpdateTransaction.UseRuntimeFiles`를 통해 설치 폴더의 `.hwpsavehook-update.lock`을 배타적 잠금(`FileShare.None`, 최대 대기 3초)으로 잡은 채 `SaveHookLauncher.LaunchTransparent`(세션 뮤텍스 5초 대기 + `HangulProcesses.GetStateForPath` 모듈/로그/PE 검사 + `Process.Start`)를 실행한다. 사용자가 탐색기에서 여러 문서를 한꺼번에 열면(예: 5개 이상 선택 후 Enter), 여러 `HwpSaveHook.exe --open` 프로세스가 동시에 같은 `.hwpsavehook-update.lock`에서 직렬화된다. 앞선 프로세스들의 실행·모듈/로그 스캔·백신 검사 시간이 누적 3초를 넘기면 대기하던 후속 프로세스가 `OpenExclusive`에서 `IOException`(공유 위반, HRESULT `0x80070020`)을 던지고, `TransparentRunner`는 `HangulStartingException`만 재시도하므로 문서 열기가 즉시 실패한다.
+* **발생 조건:** 쓰기 가능한 설치 폴더에서 탐색기로 여러 `.hwp`/`.hwpx` 파일을 동시에 선택해 열거나 빠르게 연속 더블클릭할 때, 디스크/AV 스캔이나 초기 `Hwp.exe` 시작 부하로 앞선 프로세스들이 잠금을 3초 이상 점유하는 경우.
+* **영향:** 동시에 연 문서 중 일부가 열리지 않고 `"한글을 실행하지 못했습니다.\n다른 프로세스에서 파일을 사용 중이기 때문에 프로세스가 액세스할 수 없습니다."` 오류 창이 뜬다.
+* **근거:**
+  * `UpdateTransaction.cs:60`: `OpenExclusive(path, TimeSpan.FromSeconds(3))` (`FileShare.None` — 읽기 전용 실행끼리도 상호 배타적으로 직렬화함)
+  * `SaveHookLauncher.cs:386`: 내부 세션 뮤텍스 대기는 5초(`TimeSpan.FromSeconds(5)`)인데 바깥쪽 설치 폴더 잠금이 더 짧은 3초임.
+  * `TransparentRunner.cs:130`: `catch (HangulStartingException) when (ShouldRetryOnStarting(attempt))` — 설치 폴더 잠금 경합 `IOException`은 재시도하지 않고 L162의 일반 예외 처리로 떨어짐.
+* **반증 확인:**
+  * 읽기 전용 폴더(`UnauthorizedAccessException` 분기, L65)에서는 `FileShare.Read` 공유 읽기 핸들을 사용해 여러 실행 프로세스가 동시에 잠금을 공유할 수 있지만, 일반적인 쓰기 가능 설치 폴더(`%LOCALAPPDATA%\Programs\HwpSaveHook` 등, `MANUAL-VERIFICATION.md:5` 권장 경로)에서는 L60이 `FileShare.None`을 열어 실행 프로세스 간에도 불필요한 배타적 경합이 발생한다.
+  * `UseRuntimeFiles`의 원래 목적은 **실행(읽기) vs 업데이트(쓰기)** 간 상호 배제이지, 실행(읽기)끼리의 3초 배타 잠금이 아니다(실행 직렬화는 이미 내부의 5초 세션 뮤텍스가 담당).
+* **호출/영향 범위:** `TransparentRunner.RunAsync` 및 `MainWindow.Start` → `UpdateTransaction.UseRuntimeFiles` → `AcquireRuntimeLock` → `OpenExclusive`.
+* **권장 수정 방향:**
+  * `AcquireRuntimeLock`이 업데이트가 아닌 런타임 읽기 경로에서는 `FileAccess.Read, FileShare.Read`로 잠금을 열어 **다중 런처 간 공유(reader-reader 공존)**를 허용하고, `UpdateTransaction.Acquire`(업데이트·복구 쓰기 경로)만 `FileAccess.ReadWrite, FileShare.None`(exclusive writer)을 사용하도록 독자-저자(RW) 잠금 의미를 맞춘다(파일이 아직 없을 때만 `OpenOrCreate`로 생성 후 즉시 공유 읽기 핸들로 전환).
+  * 추가로 잠금 대기 타임아웃도 세션 뮤텍스(5초) 이상으로 맞추고, 경합 시 사용자 친화적 한국어 메시지를 반환한다.
+* **필요한 회귀 테스트:** 5개 이상의 스레드/프로세스가 동시에 `UpdateTransaction.UseRuntimeFiles`를 호출하고 내부 작업이 각 1초 소요되는 상황에서, 모든 호출이 잠금 경합 `IOException` 없이 성공하는지(반면 `UpdateTransaction.Acquire`와 동시에 실행할 때는 여전히 상호 배제되는지) 검증한다.
+
+---
+
+### [ISSUE-006] `RegressionTests`의 `CountOtherLauncherProcesses` 테스트가 호스트 `dotnet.exe` 공유로 인해 환경 의존적으로 실패함
+
+* **위치:** [RegressionTests.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/launcher.tests/RegressionTests.cs#L47-L67)
+* **우선순위:** Low
+* **신뢰도:** Confirmed
+* **문제:** `RegressionTests.cs:49-66`은 현재 테스트 프로세스의 실행 파일(`Environment.ProcessPath!`, 즉 `dotnet.exe`)과 프로세스 이름(`"dotnet"`)으로 `UpdateInstaller.CountOtherLauncherProcesses(selfPath, selfName) == 0`을 검증한다. 같은 SDK의 `dotnet.exe`를 사용하는 다른 프로세스(예: 직전 `dotnet build`가 남긴 MSBuild/VBCSCompiler 상주 빌드 서버, IDE 백그라운드 프로세스)가 시스템에 하나라도 실행 중이면 테스트가 실패한다.
+* **발생 조건:** `private/toolchain/dotnet-10.0.404/dotnet.exe`(또는 시스템 `dotnet.exe`)가 빌드 서버 노드 재사용(`VBCSCompiler`/MSBuild)이나 다른 터미널 작업으로 이미 실행 중인 상태에서 테스트 스위트를 실행할 때.
+* **영향:** 프로덕션 런처(`HwpSaveHook.exe`)의 동작 결함은 아니나, 로컬 빌드·CI 검증(`Build-Local.ps1`)에서 비결정적 테스트 실패(false negative)를 유발한다. 본 감사에서 기존 테스트 실행 시 실제로 `287/288 passed, 1 failed` (`FAIL update: the current process alone is not another launcher`)가 재현되었으며, 당시 `PID 16564`로 같은 `dotnet-10.0.404\dotnet.exe` 프로세스가 상주 중이었다.
+* **근거:**
+  * `RegressionTests.cs:65-66`: `UpdateInstaller.CountOtherLauncherProcesses(selfPath, selfName) == 0`
+  * 본 감사 테스트 실행 로그: `FAIL update: the current process alone is not another launcher` (`Get-Process dotnet`으로 동일 경로 `dotnet.exe` PID 16564 확인).
+* **반증 확인:** `UpdateInstaller.CountOtherLauncherProcesses`의 구현(`UpdateInstaller.cs:438-460`) 자체는 `process.Id == self`를 정확히 제외하고 `FileIdentity.SameFile`로 같은 실행 파일을 세므로 정상이다. 결함은 테스트가 `dotnet.exe`를 다른 프로세스가 절대 쓰지 않는다고 가정한 점에 있다.
+* **호출/영향 범위:** `private/save-hook/launcher.tests/RegressionTests.cs` 및 이를 호출하는 `Build-Local.ps1`, `.github/workflows/release.yml`.
+* **권장 수정 방향:** 테스트 시작 전 `int baseline = UpdateInstaller.CountOtherLauncherProcesses(selfPath, selfName);`를 측정해 자식 프로세스 실행 중 `baseline + 1`, 종료 후 `baseline`으로 돌아오는지 검증하거나, 임시 폴더에 고유 이름의 실행 파일 복사본(예: `timeout.exe` 복사본)을 띄워 격리 테스트한다.
+* **필요한 회귀 테스트:** 동일 `dotnet.exe` 프로세스가 백그라운드에 실행 중인 환경에서도 `RegressionTests`가 100% 결정적으로 통과하는지 확인한다.
 
 ---
 
 ## 5. Potential Functional Gaps
 
-| 구분 | 내용 |
-|---|---|
-| **Confirmed Gap** | **복구 도우미 폴더 누수.** `UpdateInstaller.LaunchRecoveryHelper`(396–413행)는 `recovery-<guid>` 폴더를 만들고 EXE와 `.config`를 복사한 뒤 도우미를 시작한다. `.config`가 없거나 `Process.Start`가 실패하면(백신 차단 등) `lease` 파일이 없는 폴더가 남는다. `PruneStaging`(561–580행)은 `lease`가 없는 폴더를 건너뛰므로 영구히 남는다. 복구 대기 상태에서 런처를 실행할 때마다 EXE 사본이 하나씩 쌓일 수 있다. 영향은 디스크 수백 KB 단위다. 생성 직후 `lease`를 만들거나, 예외 시 폴더를 지우면 된다. |
-| **Confirmed Gap** | **GUI·투명 실행 흐름의 자동 테스트 부재.** `App.RunTransparentAsync`, `App.ApplyUpdate`의 재시도·재실행 분기, `MainWindow`의 상태 전이는 `--smoke` 외에 자동 검증이 없다. ISSUE-001처럼 실행 중 상태와 잠금의 상호작용 문제는 수동 체크리스트로만 확인된다. 판정 로직을 `RunTransparentAsync`에서 UI 의존이 없는 코어 함수로 분리하면 시험할 수 있다. |
-| **Confirmed Gap (테스트 신뢰도)** | `SaveHookLauncher.EvaluateGate`는 운영 코드에서 호출되지 않는다(테스트 92–108행만 사용). 운영 게이트는 `CreatePlan`이다. 기능 위험은 없지만 테스트가 실제 경로를 검증한다고 오해하기 쉽다. |
-| **Likely Gap** | **오래 걸리는 GUI 상태 조회.** `HangulProcesses.GetState()`(GUI 스캔과 `HangulAlreadyRunningException` 처리)는 토큰을 모를 때 실행 중인 한글마다 `HwpBuildInspector.Inspect(path)`로 `Hwp.exe` 전체(약 50MB)를 읽는다(116행). 이 호출은 `Task.Run`으로 돌지만 시간 제한이 없다. 네트워크 드라이브에 설치된 한글이 여러 개 떠 있으면 상태 문구 갱신이 오래 걸릴 수 있다. 설치 경로 확인과 같은 `InspectWithTimeoutAsync` 적용을 고려한다. |
-| **추정** | 같은 PC의 다른 Windows 세션(빠른 사용자 전환)에서 같은 설치 폴더의 프로파일러 DLL을 로드한 한글이 실행 중이면, 현재 세션만 검사하는 `IsHangulRunningInSession` 때문에 업데이트가 DLL 교체 단계에서 롤백될 것으로 보인다. ISSUE-002와 같은 안전한 실패이며 재현하지 않았다. |
+* **[Confirmed Gap] `.NET Framework 4.8` GUI 런타임 경로에 대한 자동화 테스트 부재**
+  * 288개의 자체 테스트(`launcher.tests`)는 모두 `.NET 10`(`net10.0-windows`)에서 실행되며 `App.xaml.cs`, `MainWindow.*.cs`, `InstallationChoiceWindow.cs`는 `--smoke` 기동 검사만 수행한다. 이로 인해 `[ISSUE-001]`(STA 스레드 위반)처럼 `core` 리팩터링과 WPF GUI 경계에서 발생하는 결함이 자동 테스트에서 전혀 걸러지지 않는다.
+* **[Confirmed Gap] 설치 탐색(`HwpInstallations.Discover`)의 Windows 11 `UserChoiceLatest\ProgId` 미조회**
+  * [WindowsIntegration.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Platform/WindowsIntegration.cs#L170)는 Windows 11 24H2+의 `UserChoiceLatest\ProgId`를 우선 읽지만, [HwpInstallations.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Discovery/HwpInstallations.cs#L212-L215)는 구 `UserChoice` 키만 조회한다. 비표준 경로에 설치되고 Windows 11 기본 앱으로만 연결된 한글은 파일 연결 기반 탐지에서 누락될 수 있다.
+* **[Confirmed Gap] 오토메이션 서버 진단(`GetAutomationServers`)의 `HWPFrame.HwpObject.2` 미조회**
+  * [HwpxExport.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Execution/HwpxExport.cs#L413)는 `HWPFrame.HwpObject` 조회 실패 시 `HWPFrame.HwpObject.2`로 폴백하지만, CLI `list` 진단에 쓰이는 [HwpInstallations.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Discovery/HwpInstallations.cs#L351)의 `ReadAutomationServer`는 `HWPFrame.HwpObject\CLSID`만 읽는다. `HWPFrame.HwpObject.2`만 등록된 환경에서는 내보내기가 동작하더라도 `list`의 `automation` 항목이 비어 표시된다.
+* **[Confirmed Gap] 프로파일러가 비대상 x86 .NET 자식 프로세스에서 언로드되지 않고 잔류**
+  * [HwpSaveHookProfiler.cpp](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/profiler/HwpSaveHookProfiler.cpp#L151)에서 프로세스 이름이 `Hwp.exe`가 아닐 때 `CORPROF_E_PROFILER_CANCEL_ACTIVATION` 대신 `S_OK`를 반환한다. `Hwp.exe`가 상속 환경변수로 x86 .NET 자식 프로세스를 띄우면 `HwpSaveHookProfiler.dll`이 해당 자식 프로세스에 로드된 채 남게 되어, `Hwp.exe` 종료 후에도 자식 프로세스가 살아 있으면 업데이트 시 DLL 교체가 막힐 수 있다.
+* **[Confirmed Gap] `PruneStaging`의 비-POSIX 삭제 파일시스템 호환성 여지**
+  * [UpdateInstaller.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Update/UpdateInstaller.cs#L629-L630)은 `OpenStageLease` 핸들을 연 상태에서 `Directory.Delete(dir, recursive: true)`를 호출한다. 본 감사에서 Windows 11 NTFS + `.NET Framework 4.8` 환경에서는 정상 삭제됨을 확인했으나, POSIX delete를 지원하지 않는 구형 Windows 10(1903 미만)이나 리다이렉션된 SMB/FAT32 경로에서는 `RemoveDirectoryW`가 `ERROR_DIR_NOT_EMPTY`로 실패하고 `lease`만 삭제되어 빈 `update-*`/`recovery-*` 폴더가 영구 잔류할 수 있다. (`HwpxExport.CleanupWork`처럼 `lease` 삭제 후 핸들을 닫고 `Directory.Delete`를 호출하는 편이 더 안전하다.)
+* **[Confirmed Gap] `.github/workflows/release.yml`의 `workflow_dispatch` 수동 실행 불가**
+  * [release.yml](file:///d:/twbeatles-repos/HwpLegacySave-clean/.github/workflows/release.yml#L10-L41)에 `workflow_dispatch`가 선언되어 있으나 입력 파라미터가 없고 `${{ github.ref_name }}`이 `vX.Y.Z` 형식인지 검사하므로, 기본 브랜치(`main`)에서 수동 실행하면 항상 실패한다.
+* **[Likely Gap] `WindowsIntegration`의 마이너 엣지 케이스 2건**
+  * `BuildWrapperCommand`([WindowsIntegration.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Platform/WindowsIntegration.cs#L315-L318))는 `CommandExecutable`과 달리 `Environment.ExpandEnvironmentVariables`를 호출하지 않아, 따옴표 없이 환경변수만으로 `Hwp.exe`를 가리키는 비표준 레지스트리 명령에서 `.exe` 검색이 `-1`을 반환해 잘못된 문자열 슬라이싱이 발생할 수 있다.
+  * `DisableAssociationCore`([WindowsIntegration.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Platform/WindowsIntegration.cs#L605))는 `backupFile`의 상위 설정 디렉터리가 없는 상태에서 호출되면 `File.Delete(backupFile)`이 `DirectoryNotFoundException`을 던질 수 있다.
+* **[추정] 한글 2018·2020·2024 및 공공기관용 에디션의 실기 저장·내보내기 호환성**
+  * `HwpBuildCatalog.Verified`와 `profiler/Target.h`에 실기 검증 등록된 빌드는 한글 2022 교육기관용 `12.0.0.4645` x86 1종뿐이다. 한글 2024 등 최신 빌드의 실제 저장 분기·IL 구조·COM 오토메이션 동작은 실기 검증 전까지 런타임 불확실성이 남아 있다.
 
 ---
 
 ## 6. Documentation Mismatches
 
-기능 설명 수준의 실질적 불일치는 **없다**. README·`docs/BUILD.md`·`docs/MANUAL-VERIFICATION.md`·`updates/README.md`의 시간 제한(8초/15초/12초, `list` 20초, `inspect` 8초), 로그 보존(14일·200개), 매니페스트 만료(1년)와 갱신(90일 전, 월 1회), 업데이트 재시도(1회), 종료 코드 표가 구현과 일치함을 확인했다.
+문서(`README.md`, `docs/BUILD.md`, `docs/VERSION-COMPATIBILITY.md`, `updates/README.md`)와 실제 구현은 전반적으로 매우 잘 일치하지만, 아래 4건의 불일치가 확인되었다.
 
-참고 사항:
-- `launcher.tests/Program.cs` 677–678행의 주석은 "동시 더블클릭 등"에서 두 번째 실행이 진행된다고 설명한다. 운영 경로는 상태 재검증 때문에 이를 거부할 수 있다(ISSUE-001). 문서가 아닌 테스트 주석과 동작의 불일치다.
-- `CLAUDE.md`·`AGENTS.md`는 저장소에 없다. 개발 규칙은 README와 `docs/BUILD.md`가 대신한다.
-- README의 "프로젝트 감사 보고서" 링크는 이 파일을 가리키며, 이번 개정으로 내용이 전면 교체됐다. 이전 판은 Git 이력에서 볼 수 있다.
+1. **CLI `inspect` 오류 시 종료 코드 및 출력 형식 불일치**
+   * **문서:** [docs/BUILD.md](file:///d:/twbeatles-repos/HwpLegacySave-clean/docs/BUILD.md#L91) 및 [L104](file:///d:/twbeatles-repos/HwpLegacySave-clean/docs/BUILD.md#L104)는 `list`·`inspect`의 검사 실패를 `inspection-failed`와 종료 코드 `5`로 안내한다.
+   * **실제 구현:** [InstallDiagnostics.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/launcher/InstallDiagnostics.cs#L109-L119)의 `Inspect`는 `TimeoutException`만 JSON(`inspection-failed`) + 종료 코드 `5`를 반환하고, `IOException`·`UnauthorizedAccessException`·`SecurityException`은 표준 오류(평문) + 종료 코드 `2`를 반환한다(반면 `list`·`plan`·`launch`는 동일 예외를 모두 `inspection-failed` + 종료 코드 `5`로 반환).
+2. **Windows 11 `UserChoiceLatest` 지원 범위 차이**
+   * **문서:** [docs/BUILD.md](file:///d:/twbeatles-repos/HwpLegacySave-clean/docs/BUILD.md#L75)는 더블클릭 연동에서 `UserChoice`·`UserChoiceLatest`를 모두 확인한다고 기술하고 구현도 일치하지만, 설치 탐색([HwpInstallations.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Discovery/HwpInstallations.cs#L212-L215))은 구 `UserChoice`만 조회한다.
+3. **소스 내부의 구버전 분리 DLL 주석 잔존**
+   * **문서:** [docs/BUILD.md](file:///d:/twbeatles-repos/HwpLegacySave-clean/docs/BUILD.md#L22)는 배포 GUI가 공용 Core DLL을 따로 로드하지 않고 단일 EXE로 포함한다고 정확히 설명한다.
+   * **실제 구현(주석):** [UpdateInstaller.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/core/Update/UpdateInstaller.cs#L208-L211)의 `LaunchHelper` 상단에 과거 분리 DLL 시절의 XML 주석(`"GUI가 Core를 별도 DLL로 참조하므로 헬퍼 폴더에도 함께 둔다"`)이 그대로 남아 있다.
+4. **CLI 진입 파일 상단 주석의 명령 목록 누락**
+   * **문서:** `docs/BUILD.md` 및 `LauncherCli.Usage`에는 `list`, `export-hwp`, `update-verify`가 모두 포함되어 있으나, [Program.cs](file:///d:/twbeatles-repos/HwpLegacySave-clean/private/save-hook/launcher/Program.cs#L24-L30) 상단 주석에는 해당 3개 명령이 누락되어 있다.
 
 ---
 
 ## 7. Recommended Fix Plan
 
 ### Phase 1 — Immediate
-데이터 손상·심각한 보안 문제는 없다. 사용자가 체감하는 기능 실패를 먼저 고친다.
-1. **ISSUE-001:** 투명 실행의 상태 재검증에 "최근 시작된 한글" 유예를 도입한다(짧은 폴링 또는 PID 기록). 최초 조회, `beforeStart`, 사후 확인 세 지점의 기준을 하나로 맞춘다.
+
+1. **`[ISSUE-001]` WPF STA 스레드 위반 수정:** `App.xaml.cs`의 `WpfTransparentInteraction.ChooseInstallation`(및 일관성을 위해 `ConfirmNormalMode`, `ConfirmUnverifiedRunning`)에서 `Application.Current.Dispatcher.Invoke(...)`로 UI 스레드 마샬링을 적용한다.
+2. **`[ISSUE-002]` 네이티브 프로파일러 `Shutdown()`–`RequestOnWorker` 동기화:** `HwpSaveHookProfiler.cpp`에 종료 플래그/원자적 상태 전이를 추가해 `Shutdown()` 이후 `ICorProfilerInfo4` 메서드 호출과 `Release()`가 일어나지 않도록 보호하고, 비대상 프로세스에서는 `CORPROF_E_PROFILER_CANCEL_ACTIVATION` 반환을 검토한다.
+3. **`[ISSUE-003]` `LaunchRecoveryHelper`의 `.config` 조건부 복사:** `UpdateInstaller.cs:412`를 `LaunchHelper`와 동일하게 `if (File.Exists(config))` 가드로 수정해 `.config` 누락 시에도 중단된 업데이트가 자동 복구되도록 보장한다.
 
 ### Phase 2 — Stability
-2. **ISSUE-002:** 업데이트 다운로드 전(GUI)과 교체 직전(도우미)에 같은 설치 폴더의 다른 런처 프로세스를 검사한다. 걸리면 파일을 바꾸지 않고 `failed`와 구체적인 안내를 반환한다.
-3. **복구 도우미 폴더 누수:** `LaunchRecoveryHelper`에서 폴더를 만든 직후 `lease`를 생성하거나, 실패 시 폴더를 정리한다.
-4. GUI `GetState()` 호출에 시간 제한을 적용하거나, 토큰을 모를 때 전체 파일을 읽지 않도록 `CreatePlan`에서 얻은 토큰을 재사용한다.
+
+1. **`[ISSUE-004]` `compatible-mode` 다중 창 동기화:** `MainWindow.RefreshMode()`에서 `_allowCompatible` 변경 감지 시 `_plan`을 재계산하고, `MainWindow.Start()`에서도 `SaveHookSettings.ReadCompatibleEnabled()`를 재검증한다.
+2. **`[ISSUE-005]` `UpdateTransaction.AcquireRuntimeLock` 독자-저자 잠금 전환:** 런타임 읽기 경로(`UseRuntimeFiles`)는 공유 읽기 핸들(`FileShare.Read`)로 다중 문서 동시 열기 시 불필요한 3초 배타 경합을 제거하고, 업데이트 쓰기 경로(`Acquire`)만 배타 잠금(`FileShare.None`)을 유지한다.
+3. **OS/진단/정리 보완:**
+   * `HwpInstallations.Discover`에 `UserChoiceLatest\ProgId` 추가, `ReadAutomationServer`에 `HWPFrame.HwpObject.2` 폴백 추가.
+   * `UpdateInstaller.PruneStaging`에서 `lease` 파일 삭제 후 핸들을 닫은 다음 `Directory.Delete`를 호출하도록 순서 개선.
+   * `InstallDiagnostics.Inspect`의 `IOException`/`UnauthorizedAccessException`/`SecurityException` 반환 코드·형식을 `list`/`plan`과 일관되게 통일(exit 5 + `inspection-failed`).
+   * `WindowsIntegration.BuildWrapperCommand`의 환경변수 확장 및 `DisableAssociationCore`의 `DirectoryNotFoundException` 방어 추가.
 
 ### Phase 3 — Structural
-5. `RunTransparentAsync`의 판정 흐름(경로 해석 → 계획 → 상태 → 확인 필요 여부 → 실행 → 사후 판정)을 UI 콜백을 주입받는 코어 함수로 분리해 자동 테스트 대상으로 만든다.
-6. 사용되지 않는 `EvaluateGate`를 제거하거나 `CreatePlan`이 이를 쓰도록 통합해 테스트와 운영 경로를 일치시킨다.
-7. 2,000줄짜리 단일 테스트 파일을 영역별(판정·탐색·연동·업데이트·내보내기)로 나눠 실패 위치와 커버리지를 파악하기 쉽게 한다.
+
+1. **`[ISSUE-006]` 테스트 격리 개선:** `RegressionTests`의 `CountOtherLauncherProcesses` 테스트가 호스트 `dotnet.exe`에 의존하지 않고 baseline 비교 또는 고유 임시 실행 파일로 독립 검증하도록 수정한다.
+2. **`.NET Framework 4.8` GUI/WPF 통합 테스트 하네스 추가:** `Build-Local.ps1`에서 `--smoke` 외에 `net48` WPF `Dispatcher` + `TransparentRunner` + `WpfTransparentInteraction` 경계와 `MainWindow` 상태 전이를 검증하는 자동 테스트 단계를 추가한다.
+3. **CI 워크플로 정리:** `release.yml`의 `workflow_dispatch`에 태그 입력을 추가하거나 불필요 시 제거한다.
 
 ---
 
 ## 8. Test Recommendations
 
-| 종류 | 대상 | 입력 조건 | 기대 결과 |
-|---|---|---|---|
-| Concurrency | ISSUE-001 | 가짜 `Hwp.exe`(Hancom 버전 정보, x86, 대기)를 시작하고 50ms 뒤 `LaunchTransparent(hooked plan, approved=null)` 호출 | 수정 전: `HangulAlreadyRunningException`. 수정 후: 유예 시간 안에서 대기하고, 해당 PID의 `ReJITState … request-accepted` 로그를 쓰면 진행 |
-| Concurrency | ISSUE-001 보호 유지 | 같은 가짜 `Hwp.exe`를 시작 후 유예 시간보다 오래 둔 뒤 호출(로그 없음) | `SomeUnhooked`로 거부(시작 메뉴로 연 한글 경고 유지) |
-| Integration | ISSUE-001 사후 확인 | 자식이 즉시 종료(`ProcessExited`)하고 기존 한글이 `Pending`인 상태 | 경고 없이 0 반환, 로그 삭제 |
-| Integration | ISSUE-002 | 임시 설치 폴더에서 `HwpSaveHook.exe`를 실행해 둔 채 `ReplaceFiles` | 수정 전: `rolled-back`, 모든 파일 해시 보존. 수정 후: 교체 전 `failed`, 파일 무변경, 안내 문구 |
-| Regression | 복구 폴더 누수 | `LaunchRecoveryHelper`에 `.config` 없는 런처 경로 전달 → 예외 → 8일 뒤 기준 `PruneStaging` | 남은 `recovery-*` 폴더가 정리됨(또는 처음부터 남지 않음) |
-| Unit | 상태 판정 표 | `GetState` 입력 조합: 모듈 없음/있음 × 로그 없음/`request-accepted`/`il-installed`+`compiled`/`failed` × 경로 일치/불일치 | `SomeUnhooked`/`Unknown`/`Pending`/`AllHooked`/`OtherInstallation`이 문서(BUILD.md) 설명과 일치 |
-| End-to-End (수동, 실제 한글) | 다중 열기 | 한글을 끈 상태에서 `.hwp` 5개를 선택하고 Enter | 5개 모두 같은 한글 창에서 열리고 오류·경고 없음. 저장 시 모두 HWP 5 후보 |
-| End-to-End (수동) | 업데이트 | 런처 창 2개를 연 상태에서 [설치] | 수정 후: 다운로드 전에 "다른 런처 창을 닫으세요" 안내. 닫은 뒤 재시도하면 성공 |
-| Platform-specific | 경로 별칭 | `SUBST` 드라이브·8.3 이름으로 지정한 `Hwp.exe`로 투명 실행 + 실행 중 상태 조회 | `OtherInstallation`으로 오판하지 않음(`FileIdentity`) |
-| Platform-specific | ARM64 | Windows ARM64(x64 에뮬레이션)에서 GUI `--smoke`, `list`, 다중 열기 | x86 프로파일러 로드와 상태 판정이 x64와 같음 |
+* **Unit**
+  * **`MainWindow` / `SaveHookLauncher` 호환 모드 전환:** `compatible-mode.txt`가 외부에서 `"off"`→`"on"`으로 변경된 뒤 `RefreshMode()`가 `_plan.Hooked == true`로 갱신하고 `Start()`가 불일치 시 실행을 중단하는지 검증 (입력: 호환 메타데이터를 가진 더미 x86 PE + `compatible-mode.txt` 변경 / 기대: UI 상태와 실제 `LaunchPlan.Hooked` 일치).
+  * **`LaunchRecoveryHelper` `.config` 부재 복구:** 설치 폴더에 `HwpSaveHook.exe`와 미완료 `.hwpsavehook-update` 저널·백업이 있고 `HwpSaveHook.exe.config`가 없는 상태에서 `LaunchRecoveryHelper` 호출 시 예외 없이 도우미를 시작하고 복구 후 원본 `.config`가 복원되는지 검증.
+  * **`WindowsIntegration.BuildWrapperCommand` 환경변수 확장:** 입력 `originalCommand = "%HWP_VAR% %1"`(환경변수 `%HWP_VAR%`가 `C:\HNC\Hwp.exe`로 확장됨)일 때 래퍼 명령에 `"%1"`만 정확히 포함되고 깨진 문자열이 남지 않는지 검증.
+* **Integration**
+  * **WPF STA 스레드 경계 통합 테스트 (`.NET Framework 4.8`):** `App`의 `WpfTransparentInteraction`을 `TransparentRunner.RunAsync`에 연결하고 `ResolveLaunchAsync`가 `Choices = ["C:\\a\\Hwp.exe", "C:\\b\\Hwp.exe"]`를 비동기(`Task.Run`)로 반환할 때, `ChooseInstallation`이 STA 스레드에서 실행되어 `InvalidOperationException` 없이 `InstallationChoiceWindow`를 생성하는지 검증.
+  * **CLI `inspect` 예외 일관성:** 접근 거부된 `Hwp.exe` 경로로 `hwp-save-hook inspect --hwp ...` 실행 시 `list`/`plan`과 동일하게 JSON `{"status": "inspection-failed", ...}`와 종료 코드 `5`를 반환하는지 검증.
+* **End-to-End**
+  * **다중 설치 PC 투명 실행 흐름:** 2개의 더미 `Hwp.exe` 설치본과 빈 설정 폴더에서 `HwpSaveHook.exe --open sample.hwp` 실행 → 설치 선택 창 표시 → `[이 경로 사용]` 선택 시 `hwp-path.txt` 저장 후 실행, `[취소]` 선택 시 종료 코드 0 및 실행 안 함, `[자동 선택]` 선택 시 `hwp-path-auto.txt` 저장 확인.
+  * **업데이트 중단 후 `.config` 누락 복구 E2E:** 업데이트 교체 직후 `.config` 삭제 및 프로세스 강제 종료 → `HwpSaveHook.exe` 재실행 → 자동 복구 도우미 기동 → 원본 `HwpSaveHook.exe` + `HwpSaveHook.exe.config` + `profiler\HwpSaveHookProfiler.dll` 해시 복원 확인.
+* **Concurrency**
+  * **다중 문서 동시 열기(`UseRuntimeFiles` 경합):** 쓰기 가능한 설치 폴더에서 8개의 동시 태스크가 `UpdateTransaction.UseRuntimeFiles`를 호출하고 각 태스크 내부가 1.5초 소요될 때, 8개 모두 `IOException` 없이 성공하는지 검증. 동시에 별도 태스크가 `UpdateTransaction.Acquire`를 호출하면 모든 런타임 작업이 끝날 때까지 배타적으로 대기하는지 검증.
+  * **네이티브 프로파일러 빠른 종료 스트레스 테스트:** x86 관리 테스트 프로세스를 `HwpSaveHookProfiler.dll` 부착 상태로 시작해 `ModuleLoadFinished` 직후 종료하는 시나리오를 200회 반복해 크래시(`0xC0000005`)·교착·미처리 예외 0건 확인.
+* **Regression**
+  * **`RegressionTests`의 `CountOtherLauncherProcesses` 호스트 독립성:** 동일 경로의 별도 `dotnet.exe` 프로세스를 백그라운드에 띄워 둔 상태에서 `hwp-save-hook-tests`를 실행해도 `CountOtherLauncherProcesses` 회귀 테스트가 통과하는지 검증.
+* **Platform-specific**
+  * **Windows 11 24H2+ `UserChoiceLatest` 탐지:** `HKCU\...\FileExts\.hwp\UserChoiceLatest\ProgId`에만 등록된 비표준 경로 `Hwp.exe`를 `HwpInstallations.FindAll()`이 탐지하는지 검증.
+  * **비-POSIX 삭제 환경 / 공유 폴더 스테이징 정리:** `PruneStaging` 호출 시 `lease` 핸들을 닫은 뒤 디렉터리를 삭제해 `Directory.Exists(work) == false`가 파일시스템 특성과 무관하게 보장되는지 검증.
 
 ---
 
 ## 9. Final Assessment
 
-| 항목 | 평가 | 근거 |
+| 평가 항목 | 등급 | 근거 |
 |---|---|---|
-| Functional Correctness | **Acceptable** | 핵심 흐름(계획·게이트·실행·내보내기·업데이트)은 판독과 257개 테스트로 확인했다. 다중 문서 동시 열기에서 기능 실패 가능성(ISSUE-001, Likely)이 남아 있다. |
-| Runtime Stability | **Good** | 탐색·검사에 시간 제한이 있고, 블로킹 I/O는 백그라운드에서 수행한다. 예외는 사용자 메시지로 수렴하고, 프로파일러는 예외를 CLR로 던지지 않는다. |
-| Data Integrity | **Good** | 저널 기반 업데이트와 역순 롤백, 덮어쓰기 없는 내보내기, 소유권을 확인하는 레지스트리 복원, 원자적 설정 쓰기를 갖췄다. 손상 경로를 찾지 못했다. |
-| Error Resilience | **Good** | 중단 후 재실행 시 복구 도우미가 동작하고, 커밋 후 정리 실패를 허용하며, 다운로드는 1회 재시도하고 전체 시한이 있다. 내보내기 고아 작업도 정리한다. 남은 것은 경미한 누수(Gap)뿐이다. |
-| Cross-platform Robustness | **Acceptable** | 의도적으로 Windows 전용이다(Linux/macOS 미지원은 결함이 아님). 경로 별칭·한글 경로·공백 인용은 처리한다. ARM64 에뮬레이션과 다중 세션은 실측하지 않았다. |
-| Test Confidence | **Acceptable** | 코어 로직 테스트는 촘촘하고 모두 통과한다(격리된 HKCU·임시 폴더, 프로세스 중단 시나리오 포함). GUI·투명 실행 흐름과 실제 한글 연동은 수동 체크리스트에만 의존한다. |
+| **Functional Correctness** | **Needs Work** | 핵심 게이트·내보내기·업데이트 로직은 탄탄하나, 다중 설치 PC 투명 실행의 STA 스레드 충돌(`[ISSUE-001]`)과 호환 모드 창 활성화 불일치(`[ISSUE-004]`)가 확인됨. |
+| **Runtime Stability** | **Needs Work** | 네이티브 프로파일러의 `Shutdown()`–워커 스레드 수명 경합(`[ISSUE-002]`)과 다중 문서 동시 실행 시 3초 설치 잠금 경합(`[ISSUE-005]`)이 존재함. |
+| **Data Integrity** | **Good** | 디스크 바이너리 무변경, HWPX 내보내기 비덮어쓰기 게시·형식 검증, 저널·백업 기반 업데이트 트랜잭션, 원자적 설정 저장 등 데이터 보호 설계가 우수함. |
+| **Error Resilience** | **Acceptable** | 타임아웃·취소·재시도·롤백 설계가 전반적으로 꼼꼼하나, 복구 도우미의 `.config` 무조건 복사(`[ISSUE-003]`)가 자동 복구의 단일 실패 지점이 됨. |
+| **Cross-platform Robustness** | **Good** | Windows 전용(WPF/COM/Win32/CLR 프로파일러) 프로젝트로서 x64 GUI + x86 프로파일러, 8.3/정션 경로(`FileIdentity`), 한글/공백 경로 인용 처리가 잘 되어 있음(단, Windows 11 `UserChoiceLatest` 탐색 및 구형 NTFS 정리 여지는 보완 필요). |
+| **Test Confidence** | **Acceptable** | 288개 자체 테스트가 코어 로직·CLI·업데이트 트랜잭션을 폭넓게 다루나, `.NET 10` 전용 실행으로 인해 `net48` WPF GUI 경계 회귀(`[ISSUE-001]`)를 놓쳤고 `RegressionTests` 1건(`[ISSUE-006]`)이 호스트 환경에 취약함. |
 
-### 실제로 먼저 수정할 문제 3개
+### 실제로 가장 먼저 수정할 문제 3개
 
-1. **ISSUE-001:** 동시 문서 열기에서 방금 시작된 한글을 미적용으로 오판하는 상태 재검증. 유예 또는 PID 기록을 도입하고 회귀 테스트를 추가한다.
-2. **ISSUE-002:** 다른 런처 창이 열려 있을 때 업데이트가 반복 롤백되는 문제. 교체 전에 검사하고 원인을 안내한다.
-3. **복구 도우미 폴더 누수:** `LaunchRecoveryHelper` 실패 시 `recovery-*` 폴더가 영구히 남는 문제. `lease`를 즉시 생성하거나 실패 시 정리한다.
+1. **`[ISSUE-001]` `WpfTransparentInteraction.ChooseInstallation` STA 스레드 위반 수정** — 다중 한글 설치 PC에서 바로가기·문서 더블클릭이 100% 실패하는 확정 회귀 버그.
+2. **`[ISSUE-002]` `HwpSaveHookProfiler.cpp`의 `Shutdown()`–`RequestOnWorker` 종료 경합 해소** — 문서 더블클릭 전달마다 실행되는 네이티브 CLR 프로파일러의 Use-After-Shutdown 크래시 위험 제거.
+3. **`[ISSUE-003]` `UpdateInstaller.LaunchRecoveryHelper`의 `.config` 존재 확인 추가** — 중단된 업데이트 자동 복구가 `.config` 누락만으로 막히지 않도록 복구 탄력성 확보.

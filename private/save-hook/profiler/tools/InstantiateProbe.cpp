@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <cor.h>
+#include <corerror.h>
 #include <corprof.h>
 #include <cstdio>
 
@@ -68,9 +69,17 @@ int wmain(int argc, wchar_t** argv)
     const bool rejit = SUCCEEDED(hr) && cb4;
     printf("CreateInstance(IID_ICorProfilerCallback4) -> 0x%08lX %s\n",
            (unsigned long)hr, rejit ? "(OK)" : "(FAIL)");
-    if (cb4) cb4->Release();
+    bool cancelsNonTarget = false;
+    if (cb4)
+    {
+        HRESULT initHr = cb4->Initialize(nullptr);
+        cancelsNonTarget = (initHr == CORPROF_E_PROFILER_CANCEL_ACTIVATION);
+        printf("Initialize(non-target process) -> 0x%08lX %s\n",
+               (unsigned long)initHr, cancelsNonTarget ? "(CANCEL_ACTIVATION OK)" : "(FAIL)");
+        cb4->Release();
+    }
     factory->Release();
 
-    printf("RESULT: %s\n", startup && rejit ? "PASS" : "FAIL");
-    return startup && rejit ? 0 : 1;
+    printf("RESULT: %s\n", startup && rejit && cancelsNonTarget ? "PASS" : "FAIL");
+    return startup && rejit && cancelsNonTarget ? 0 : 1;
 }

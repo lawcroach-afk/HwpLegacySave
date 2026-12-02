@@ -221,6 +221,14 @@ internal static class UpdateTransactionTests
                         catch (IOException) { return true; }
                     }));
 
+                using (var barrier = new Barrier(5))
+                {
+                    Task<bool>[] concurrentReads = Enumerable.Range(0, 5).Select(_ => Task.Run(() =>
+                        UpdateTransaction.UseRuntimeFiles(install, () => barrier.SignalAndWait(TimeSpan.FromSeconds(3))))).ToArray();
+                    h.Check("apply: concurrent runtime launches share the installation read lock",
+                        Task.WhenAll(concurrentReads).GetAwaiter().GetResult().All(ok => ok));
+                }
+
                 using (UpdateTransaction.Acquire(install))
                 {
                     bool contentionRejected = false;
@@ -298,8 +306,9 @@ internal static class UpdateTransactionTests
                 string active = Path.Combine(staging, "update-9.0.0-" + Guid.NewGuid().ToString("N"));
                 foreach (string work in new[] { old, active })
                 {
-                    Directory.CreateDirectory(work);
+                    Directory.CreateDirectory(Path.Combine(work, "helper"));
                     File.WriteAllText(Path.Combine(work, "lease"), "");
+                    File.WriteAllText(Path.Combine(work, "helper", "HwpSaveHook.exe"), "copy");
                     Directory.SetLastWriteTimeUtc(work, DateTime.UtcNow.AddDays(-10));
                 }
                 using (var activeLease = new FileStream(Path.Combine(active, "lease"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))

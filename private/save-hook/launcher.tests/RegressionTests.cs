@@ -48,11 +48,12 @@ internal static class RegressionTests
         {
             string selfPath = Environment.ProcessPath!;
             string selfName = Process.GetCurrentProcess().ProcessName;
+            int baseline = UpdateInstaller.CountOtherLauncherProcesses(selfPath, selfName);
             using Process other = h.StartSelf("--self-sleep");
             try
             {
                 h.Check("update: another launcher process from the same executable is found",
-                    UpdateInstaller.CountOtherLauncherProcesses(selfPath, selfName) >= 1);
+                    UpdateInstaller.CountOtherLauncherProcesses(selfPath, selfName) >= baseline + 1);
                 string elsewhere = Path.Combine(Path.GetTempPath(), "not-installed-" + Guid.NewGuid().ToString("N"), "HwpSaveHook.exe");
                 h.Check("update: launchers from other folders are not counted",
                     UpdateInstaller.CountOtherLauncherProcesses(elsewhere, selfName) == 0);
@@ -62,24 +63,37 @@ internal static class RegressionTests
                 if (!other.HasExited) other.Kill();
                 other.WaitForExit(5000);
             }
-            h.Check("update: the current process alone is not another launcher",
-                UpdateInstaller.CountOtherLauncherProcesses(selfPath, selfName) == 0);
+            h.Check("update: the current process alone is not counted as another launcher",
+                UpdateInstaller.CountOtherLauncherProcesses(selfPath, selfName) <= baseline);
         }
 
-        // --- 복구 도우미 시작 실패 시 작업 폴더를 남기지 않는다 ---
+        // --- 복구 도우미: .config 누락 허용 및 시작 실패 시 작업 폴더 정리 ---
         {
             string dir = h.NewTempDir();
             try
             {
                 string root = Path.Combine(dir, "updates");
-                string launcher = Path.Combine(dir, "install", "HwpSaveHook.exe");
-                Directory.CreateDirectory(Path.GetDirectoryName(launcher)!);
-                File.WriteAllText(launcher, "exe without config");
+                string missingLauncher = Path.Combine(dir, "missing", "HwpSaveHook.exe");
                 bool failed = false;
-                try { using Process? _ = UpdateInstaller.LaunchRecoveryHelper(launcher, [], root); }
+                try { using Process? _ = UpdateInstaller.LaunchRecoveryHelper(missingLauncher, [], root); }
                 catch (IOException) { failed = true; }
                 h.Check("recovery helper: a failed start leaves no recovery folder behind",
                     failed && (!Directory.Exists(root) || Directory.GetDirectories(root, "recovery-*").Length == 0));
+
+                string launcher = Path.Combine(dir, "install", "HwpSaveHook.exe");
+                Directory.CreateDirectory(Path.GetDirectoryName(launcher)!);
+                File.Copy(Path.Combine(Environment.SystemDirectory, "where.exe"), launcher);
+                bool startedWithoutConfig = false;
+                using (Process helper = UpdateInstaller.LaunchRecoveryHelper(launcher, [], root))
+                {
+                    helper.WaitForExit(5000);
+                    startedWithoutConfig = true;
+                }
+                string[] folders = Directory.GetDirectories(root, "recovery-*");
+                h.Check("recovery helper: starts even when .config is missing from an interrupted update",
+                    startedWithoutConfig && folders.Length == 1 &&
+                    File.Exists(Path.Combine(folders[0], "HwpSaveHook.exe")) &&
+                    !File.Exists(Path.Combine(folders[0], "HwpSaveHook.exe.config")));
             }
             finally
             {
