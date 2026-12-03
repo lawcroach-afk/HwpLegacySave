@@ -165,8 +165,7 @@
 - ✅ [실기 검증 체크리스트 (릴리스 전 수동 확인)](docs/MANUAL-VERIFICATION.md)
 - 🧪 [검증 및 실기 테스트 보고서](docs/superpowers/specs/2026-11-26-hwp-save-hook-rejit-handoff.md)
 - 🔍 [프로젝트 감사 보고서 (Project Audit)](PROJECT_AUDIT.md)
-- 🔍 [후속 감사 보고서: 미감사 범위 (Follow-up Audit)](PROJECT_AUDIT_2.md)
-- 🔍 [추가 감사 및 조치: 실행·파일 검사·업데이트 서명](PROJECT_AUDIT_3.md)
+- 🔍 [후속 감사: UI·배포 파이프라인·테스트 체질](PROJECT_AUDIT_4.md)
 
 ---
 
@@ -192,7 +191,7 @@ HwpLegacySave/
 │   ├── launcher/     # 자동화 및 개발 검증용 CLI 도구(LauncherCli·InstallDiagnostics·ExportCommand·UpdateCommands)
 │   ├── launcher.tests/ # 영역별 자체 테스트 스위트(GatePlan·Discovery·TransparentRunner·UpdateTransaction 등)
 │   └── profiler/     # 실행 중 저장 동작을 바꾸는 x86 프로파일러 모듈 (DLL)
-├── tools/            # 저장된 파일(HWP/HWPX) 포맷 정밀 검사 유틸리티
+├── tools/            # 저장된 파일(HWP/HWPX) 형식 후보 판정 유틸리티(내용 검증 아님)
 ├── updates/          # 서명된 업데이트 매니페스트(latest.json, 릴리스 워크플로가 갱신)
 └── docs/             # 빌드 가이드 및 상세 설계 문서
 ```
