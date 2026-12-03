@@ -11,10 +11,11 @@ const CLSID CLSID_HwpSaveHookProfiler =
     { 0xE72ECB74, 0x8EC7, 0x43AE, { 0xB9, 0xF1, 0xC0, 0x3C, 0xAC, 0x1C, 0xAC, 0xD3 } };
 // clang-format on
 
-// 대상 메서드: instance bool Hwp.HwpFrame::ConvertToHwpxPath(ref string, ref string)
-// 토큰은 빌드마다 달라질 수 있어 이름과 시그니처로 찾는다.
+// 2022는 HwpFrame, 2024는 HwpEditorFrame에 같은 저장 변환 시그니처를 둔다.
+// 런처와 프로파일러 모두 하나의 대상 메서드만 허용한다.
 #define TARGET_MODULE_BASENAME L"Hwp.exe"
 #define TARGET_TYPE_NAME L"Hwp.HwpFrame"
+#define EDITOR_TARGET_TYPE_NAME L"Hwp.HwpEditorFrame"
 #define TARGET_METHOD_NAME L"ConvertToHwpxPath"
 constexpr BYTE TARGET_METHOD_SIGNATURE[] = {
     IMAGE_CEE_CS_CALLCONV_HASTHIS, 2, ELEMENT_TYPE_BOOLEAN,

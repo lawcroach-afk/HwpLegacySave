@@ -19,8 +19,8 @@ public enum HwpBuildKind
 
 /// <summary>
 /// 설치된 Hwp.exe를 읽기 전용으로 분석한 결과.
-/// <see cref="TargetToken"/>은 <c>Hwp.HwpFrame::ConvertToHwpxPath(ref string, ref string) : bool</c>를
-/// 정확한 시그니처로 찾았을 때만 값이 있다.
+/// <see cref="TargetToken"/>은 지원하는 한글 프레임에서
+/// <c>ConvertToHwpxPath(ref string, ref string) : bool</c>를 하나만 찾았을 때 값이 있다.
 /// </summary>
 public sealed record HwpBuildInfo(
     HwpBuildKind Kind,
@@ -55,6 +55,7 @@ public static class HwpBuildInspector
 {
     public const string TargetTypeNamespace = "Hwp";
     public const string TargetTypeName = "HwpFrame";
+    private const string EditorTargetTypeName = "HwpEditorFrame";
     public const string TargetMethodName = "ConvertToHwpxPath";
 
     /// <summary>instance bool (ref string, ref string)</summary>
@@ -387,10 +388,11 @@ public static class HwpBuildInspector
         int? token = null;
         List<string> targetCalls = [];
         int methodListOffset = 4 + (2 * stringIndex) + Coded(2, TypeDef, TypeRef, TypeSpec) + fieldIndex;
-        for (uint type = 0; type < rows[TypeDef] && token is null; type++)
+        for (uint type = 0; type < rows[TypeDef]; type++)
         {
             int row = typeDefTable + checked((int)(type * typeDefRow));
-            if (ReadString(Index(row + 4, stringIndex)) != TargetTypeName ||
+            string typeName = ReadString(Index(row + 4, stringIndex));
+            if (typeName is not (TargetTypeName or EditorTargetTypeName) ||
                 ReadString(Index(row + 4 + stringIndex, stringIndex)) != TargetTypeNamespace)
             {
                 continue;
@@ -405,9 +407,12 @@ public static class HwpBuildInspector
                 int methodRowOffset = methodTable + checked((int)((method - 1) * methodRow));
                 if (ReadString(Index(methodRowOffset + 8, stringIndex)) != TargetMethodName) continue;
                 if (!ReadBlob(Index(methodRowOffset + 8 + stringIndex, blobIndex)).SequenceEqual(TargetSignature)) continue;
+                if (token is not null)
+                {
+                    return new(HwpBuildKind.Managed, null, null, isX86 && requires32Bit, mvid, runtime, null, null);
+                }
                 token = unchecked((int)(0x06000000u | method));
                 targetCalls = CallsOf(pe.U32(methodRowOffset));
-                break;
             }
         }
 

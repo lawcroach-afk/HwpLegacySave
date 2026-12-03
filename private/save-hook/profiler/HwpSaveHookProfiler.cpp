@@ -447,18 +447,27 @@ private:
         }
 
         GUID mvid{};
-        mdTypeDef type = mdTypeDefNil;
-        mdMethodDef method = mdMethodDefNil;
-        const bool found = metadata->GetScopeProps(nullptr, 0, nullptr, &mvid) == S_OK &&
-            metadata->FindTypeDefByName(TARGET_TYPE_NAME, mdTokenNil, &type) == S_OK &&
-            metadata->FindMethod(type, TARGET_METHOD_NAME, TARGET_METHOD_SIGNATURE,
-                sizeof(TARGET_METHOD_SIGNATURE), &method) == S_OK;
+        const bool readMvid = metadata->GetScopeProps(nullptr, 0, nullptr, &mvid) == S_OK;
+        const auto findMethod = [metadata](const WCHAR* typeName) -> mdMethodDef {
+            mdTypeDef type = mdTypeDefNil;
+            mdMethodDef method = mdMethodDefNil;
+            if (metadata->FindTypeDefByName(typeName, mdTokenNil, &type) != S_OK ||
+                metadata->FindMethod(type, TARGET_METHOD_NAME, TARGET_METHOD_SIGNATURE,
+                    sizeof(TARGET_METHOD_SIGNATURE), &method) != S_OK)
+            {
+                return mdMethodDefNil;
+            }
+            return method;
+        };
+        const mdMethodDef frameMethod = findMethod(TARGET_TYPE_NAME);
+        const mdMethodDef editorMethod = findMethod(EDITOR_TARGET_TYPE_NAME);
         metadata->Release();
-        if (!found)
+        if (!readMvid || (frameMethod == mdMethodDefNil) == (editorMethod == mdMethodDefNil))
         {
-            Log("ModuleLoadFinished: Hwp.exe target method not found (type or signature differs).");
+            Log("ModuleLoadFinished: Hwp.exe must have exactly one target method in a supported frame.");
             return false;
         }
+        const mdMethodDef method = frameMethod != mdMethodDefNil ? frameMethod : editorMethod;
 
         bool verified = false;
         if (m_compatibleMode)

@@ -88,6 +88,32 @@ internal static class BuildInspectionTests
                 Console.WriteLine("  SKIP  inspect: Hangul 2022 12.0.0.4645 is not installed");
             }
 
+            string installed2024 = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                "HNC", "Office 2024", "HOffice130", "Bin", "Hwp.exe");
+            if (File.Exists(installed2024) && HwpBuildInspector.TryGetFileVersion(installed2024) == "13.0.0.4288")
+            {
+                HwpBuildInfo real = HwpBuildInspector.Inspect(installed2024);
+                h.Check("inspect: Hangul 2024 finds the moved conversion method and its fingerprint",
+                    real.HasCompatibleTarget && real.TargetCalls.Contains("GetUniqueHwpxPath"));
+
+                LaunchPlan beforeOptIn = SaveHookLauncher.CreatePlan(installed2024, Environment.ProcessPath!,
+                    SaveHookLauncher.ProfilerClsid, ClrKind.NetFramework, SaveHookLauncher.DefaultExpectedSha256);
+                h.Check("plan: Hangul 2024 still requires the compatibility opt-in",
+                    !beforeOptIn.Hooked && beforeOptIn.Reason == "compatible-needs-opt-in");
+
+                LaunchPlan plan = SaveHookLauncher.CreatePlan(installed2024, Environment.ProcessPath!,
+                    SaveHookLauncher.ProfilerClsid, ClrKind.NetFramework, SaveHookLauncher.DefaultExpectedSha256,
+                    allowCompatible: true);
+                h.Check("plan: Hangul 2024 uses the token found in the installed executable",
+                    real.TargetToken is int token && plan.Hooked && plan.TargetToken == token &&
+                    plan.TargetMode == TargetMode.Compatible &&
+                    plan.ProfilerEnvironment[SaveHookLauncher.TargetTokenVariable] == $"0x{token:X8}");
+            }
+            else
+            {
+                Console.WriteLine("  SKIP  inspect: Hangul 2024 13.0.0.4288 is not installed");
+            }
+
             var compatible = new HwpBuildInfo(HwpBuildKind.Managed, "13.0.0.1", "한글 2024", true, Guid.NewGuid(), "v4.0.30319", 0x06000250, null)
             {
                 TargetCalls = ["IsNullOrEmpty", "IsEducationProduct", "GetUniqueHwpxPath"],
