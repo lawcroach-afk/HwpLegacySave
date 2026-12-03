@@ -191,6 +191,35 @@ public static class SaveHookSettings
         return (false, []);
     }
 
+    /// <summary>
+    /// 비정상 종료로 남은 설정 임시 파일(setting-*.tmp)을 정리한다. 원자적 교체가 끝나면
+    /// 임시 파일은 그 자리에서 사라지므로, 남아 있는 것은 쓰기 도중 중단된 잔재다.
+    /// 다른 프로세스가 지금 쓰고 있을 수 있어 <paramref name="maxAge"/>보다 오래된 것만 지운다.
+    /// </summary>
+    internal static int PruneTempFiles(string? settingsDirectory = null, TimeSpan? maxAge = null, DateTime? utcNow = null)
+    {
+        try
+        {
+            string dir = settingsDirectory ?? DefaultSettingsDirectory;
+            if (!Directory.Exists(dir)) return 0;
+            DateTime now = utcNow ?? DateTime.UtcNow;
+            TimeSpan age = maxAge ?? TimeSpan.FromDays(1);
+            int deleted = 0;
+            foreach (string file in Directory.GetFiles(dir, "setting-*.tmp"))
+            {
+                try
+                {
+                    if (now - File.GetCreationTimeUtc(file) < age) continue;
+                    File.Delete(file);
+                    deleted++;
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException) { }
+            }
+            return deleted;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException) { return 0; }
+    }
+
     internal static void WriteSettingAtomic(string path, string value, string? settingsDirectory = null)
     {
         string dir = settingsDirectory ?? Path.GetDirectoryName(path) ?? DefaultSettingsDirectory;

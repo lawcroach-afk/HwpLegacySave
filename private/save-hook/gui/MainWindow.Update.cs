@@ -144,14 +144,24 @@ public partial class MainWindow
 
         private void RefreshIntegrationStatus()
         {
+            // 파일 연결 복구는 전역 뮤텍스를 잡을 수 있어 UI 스레드에서 최대 5초 멈출 수 있다.
+            // 복구는 백그라운드에서 하고 컨트롤 갱신만 UI 스레드에서 한다. 읽기·쓰기·문구는 그대로 둔다.
             string launcherExe = WindowsIntegration.GetCurrentLauncherExecutablePath();
-            bool repaired = false;
-            try
+            _ = Task.Run(() =>
             {
-                // 연동을 켜 둔 사용자에게서 한컴 업데이트·기본 앱 변경으로 풀린 한글 문서 연결을 다시 감싼다.
-                repaired = WindowsIntegration.RepairFileAssociation(launcherExe);
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException or InvalidOperationException) { }
+                bool repaired = false;
+                try
+                {
+                    // 연동을 켜 둔 사용자에게서 한컴 업데이트·기본 앱 변경으로 풀린 한글 문서 연결을 다시 감싼다.
+                    repaired = WindowsIntegration.RepairFileAssociation(launcherExe);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or SecurityException or InvalidOperationException) { }
+                Dispatcher.BeginInvoke(new Action(() => RefreshIntegrationControls(launcherExe, repaired)));
+            });
+        }
+
+        private void RefreshIntegrationControls(string launcherExe, bool repaired)
+        {
             if (repaired && !_busy) ActivityStatus.Text = "풀려 있던 한글 문서 더블클릭 연동을 다시 연결했습니다.";
 
             _shortcutState = WindowsIntegration.GetShortcutStatus(WindowsIntegration.GetDesktopShortcutPath(), launcherExe);

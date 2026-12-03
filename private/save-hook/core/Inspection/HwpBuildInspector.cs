@@ -36,8 +36,9 @@ public sealed record HwpBuildInfo(
     public IReadOnlyList<string> TargetCalls { get; init; } = [];
 
     /// <summary>
-    /// 메서드 본문이 한글 2022와 같은 의미(에디션 조건에서만 경로를 HWPX로 바꿈)로 보이는지.
-    /// 에디션 판정(IsGovernmentProduct 또는 IsEducationProduct)과 GetUniqueHwpxPath 호출을 모두 요구한다.
+    /// 메서드 본문이 한글 2022와 같은 의미(에디션을 확인한 뒤에만 경로를 HWPX로 바꿈)로 보이는지.
+    /// 에디션 판정(IsGovernmentProduct 또는 IsEducationProduct)이 GetUniqueHwpxPath보다 먼저 호출되어야 한다.
+    /// 호출 존재만으로는 분기·순서가 뒤바뀐 빌드를 걸러내지 못한다(ISSUE-001).
     /// </summary>
     public bool TargetSemanticsMatch => HwpBuildInspector.MatchesSemantics(TargetCalls);
 
@@ -82,11 +83,24 @@ public static class HwpBuildInspector
 
     /// <summary>
     /// IL 지문. 한글 2022 교육기관용의 ConvertToHwpxPath는 에디션을 확인한 뒤에만 고유한 .hwpx 경로를 만든다.
-    /// 이 호출이 없으면 반환값의 의미가 달라졌을 수 있어 false 반환을 적용하지 않는다.
+    /// 호출이 존재해도 순서가 뒤바뀌면(검증 전 경로 생성 등) 반환값의 의미가 달라졌을 수 있어 false 반환을 적용하지 않는다.
+    /// <paramref name="calls"/>는 등장 순서(중복 제거)이며, 에디션 판정이 GetUniqueHwpxPath보다 앞에 있어야 한다.
     /// </summary>
-    internal static bool MatchesSemantics(IReadOnlyCollection<string> calls) =>
-        (calls.Contains("IsGovernmentProduct") || calls.Contains("IsEducationProduct")) &&
-        calls.Contains("GetUniqueHwpxPath");
+    internal static bool MatchesSemantics(IReadOnlyList<string> calls)
+    {
+        int edition = -1, unique = -1;
+        for (int i = 0; i < calls.Count; i++)
+        {
+            if (edition < 0 && (calls[i] == "IsGovernmentProduct" || calls[i] == "IsEducationProduct"))
+                edition = i;
+            if (calls[i] == "GetUniqueHwpxPath")
+            {
+                unique = i;
+                break;
+            }
+        }
+        return edition >= 0 && unique > edition;
+    }
 
     public static HwpBuildInfo Inspect(string path)
     {

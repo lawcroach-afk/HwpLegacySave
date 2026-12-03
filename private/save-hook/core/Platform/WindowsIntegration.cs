@@ -164,7 +164,7 @@ public static class WindowsIntegration
 
     public static (string ProgId, bool HasExistingMapping) ResolveHwpProgId() => ResolveProgId(".hwp");
 
-    /// <summary>탐색기가 실제로 쓰는 확장자의 ProgId. Windows 11의 UserChoiceLatest가 UserChoice보다 우선한다.</summary>
+    /// <summary>확장자의 ProgId. UserChoiceLatest가 있으면 먼저 읽고, 없으면 UserChoice·시스템 기본값으로 폴백한다(읽기 전용).</summary>
     internal static (string ProgId, bool HasExistingMapping) ResolveProgId(string extension)
     {
         foreach (string userChoice in new[] { $@"{FileExtsKey}\{extension}\UserChoiceLatest\ProgId", $@"{FileExtsKey}\{extension}\UserChoice" })
@@ -494,6 +494,15 @@ public static class WindowsIntegration
                 backupWritten = true;
                 if (createdExt)
                     EnsureExtensionMapping(extKeyPath, progId);
+            }
+            else if (alreadyWrapped && backupIndex < 0)
+            {
+                // 백업 유실 감사 갭: 이미 감싸져 있는데 되돌리기 정보가 없으면(파일 삭제 등),
+                // 기계 등록값을 원본으로 간주해 기록한다. 이후 해제는 키 삭제 대신 이 값을 복원한다.
+                // 기계값도 없으면 null로 기록해 기존 정리 동작(키 삭제 후 시스템 기본값 폴백)을 유지한다.
+                backup.Add(new AssociationBackup(progId, ReadMachineCommand(progId), false));
+                WriteAssociationBackup(backupFile, backup);
+                backupWritten = true;
             }
             else if (!extensionHandled && backup.Any(entry => entry.CreatedExtensionMapping &&
                          string.Equals(entry.ProgId, progId, StringComparison.OrdinalIgnoreCase)))

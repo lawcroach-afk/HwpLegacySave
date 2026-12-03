@@ -129,6 +129,24 @@ internal static class MaintenanceTests
                 }
                 File.WriteAllText(SaveHookSettings.GetModeFilePath(settingsDir), "corrupt");
                 h.Check("settings: corrupted mode is reported", !h.Try(() => SaveHookSettings.ReadHookEnabled(settingsDir)));
+
+                // 감사 갭: 비정상 종료로 남은 설정 임시 파일은 다음 시작에서 정리된다. 최근 파일은 건드리지 않는다.
+                string tempSettings = Path.Combine(dir, "temp-settings");
+                Directory.CreateDirectory(tempSettings);
+                string oldTemp = Path.Combine(tempSettings, "setting-abcdef1234567890abcdef1234567890.tmp");
+                string freshTemp = Path.Combine(tempSettings, "setting-1234567890abcdef1234567890abcdef.tmp");
+                string modeFile = Path.Combine(tempSettings, "save-mode.txt");
+                File.WriteAllText(oldTemp, "stale");
+                File.WriteAllText(freshTemp, "active");
+                File.WriteAllText(modeFile, "on");
+                DateTime reference = new DateTime(2026, 12, 3, 0, 0, 0, DateTimeKind.Utc);
+                File.SetCreationTimeUtc(oldTemp, reference.AddDays(-2));
+                File.SetCreationTimeUtc(freshTemp, reference.AddHours(-1));
+                h.Check("settings: stale atomic-write leftovers are pruned",
+                    SaveHookSettings.PruneTempFiles(tempSettings, TimeSpan.FromDays(1), reference) == 1 &&
+                    !File.Exists(oldTemp) && File.Exists(freshTemp) && File.Exists(modeFile));
+                h.Check("settings: prune on a missing directory succeeds quietly",
+                    SaveHookSettings.PruneTempFiles(Path.Combine(dir, "never-created-settings")) == 0);
             }
             finally
             {

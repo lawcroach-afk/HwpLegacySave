@@ -74,6 +74,7 @@ public partial class MainWindow
             string installDirectory = AppDomain.CurrentDomain.BaseDirectory;
             _ = Task.Run(() => UpdateInstaller.CleanupAfterStart(installDirectory));
             _ = Task.Run(HwpxExport.CleanupAbandonedExports);
+            _ = Task.Run(() => SaveHookSettings.PruneTempFiles());
             await Scan();
             UpdateResult? previous = UpdateInstaller.ConsumeResult(installDirectory);
             if (previous is not null)

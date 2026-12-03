@@ -225,6 +225,17 @@ internal static class IntegrationTests
                 using (var command = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(commandPath))
                     h.Check("assoc: disable preserves independent command metadata", command?.GetValue("Unrelated") as string == "keep");
 
+                // 감사 갭: 감싸진 상태에서 백업 파일만 유실되면, 다시 켤 때 되돌리기 정보를 재생성한다.
+                WindowsIntegration.EnableFileAssociation(launcherExe, settingsDir, testRegistryRoot, testProgId, hasExistingSystemMapping: true);
+                File.Delete(backupFile);
+                WindowsIntegration.EnableFileAssociation(launcherExe, settingsDir, testRegistryRoot, testProgId, hasExistingSystemMapping: true);
+                h.Check("assoc: re-enabling without a backup re-records the entry",
+                    WindowsIntegration.ReadAssociationBackup(backupFile).Count == 1 &&
+                    WindowsIntegration.GetFileAssociationStatus(launcherExe, testRegistryRoot, testProgId) == IntegrationStatus.Enabled);
+                WindowsIntegration.DisableFileAssociation(settingsDir, testRegistryRoot, testProgId);
+                h.Check("assoc: disabling after backup loss cleans up without crashing",
+                    WindowsIntegration.GetFileAssociationStatus(launcherExe, testRegistryRoot, testProgId) == IntegrationStatus.Disabled);
+
                 // 명령 판별
                 h.Check("assoc: recognizes Hangul open commands",
                     WindowsIntegration.IsHangulCommand(@"""C:\Program Files (x86)\HNC\Office 2022\HOffice120\bin\Hwp.exe"" ""%1""") &&

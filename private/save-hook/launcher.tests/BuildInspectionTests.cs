@@ -110,9 +110,28 @@ internal static class BuildInspectionTests
             h.Check("structure: government edition check also satisfies the fingerprint",
                 SaveHookLauncher.EvaluateStructure(compatible with { TargetCalls = ["IsGovernmentProduct", "GetUniqueHwpxPath"] }, "AA", true) is
                     { Reason: "compatible-signature" });
+            // ISSUE-001: 호출은 같아도 순서가 뒤바뀌면(검증 전 경로 생성 등) 의미가 다를 수 있어 거부한다.
+            h.Check("structure: edition check after the unique path is not hooked",
+                SaveHookLauncher.EvaluateStructure(compatible with { TargetCalls = ["GetUniqueHwpxPath", "IsEducationProduct"] }, "AA", true) is
+                    { Decision: HookDecision.RunWithoutHook, Reason: "target-semantics-differ" });
+            h.Check("structure: unique path without any edition check is not hooked",
+                SaveHookLauncher.EvaluateStructure(compatible with { TargetCalls = ["IsNullOrEmpty", "GetUniqueHwpxPath"] }, "AA", true) is
+                    { Decision: HookDecision.RunWithoutHook, Reason: "target-semantics-differ" });
+            h.Check("structure: ordered fingerprint still accepts the verified shape",
+                HwpBuildInspector.MatchesSemantics(["IsNullOrEmpty", "IsEducationProduct", "GetUniqueHwpxPath"]) &&
+                HwpBuildInspector.MatchesSemantics(["IsGovernmentProduct", "GetUniqueHwpxPath"]) &&
+                !HwpBuildInspector.MatchesSemantics(["GetUniqueHwpxPath", "IsGovernmentProduct"]));
             h.Check("structure: AnyCPU build is not hooked by the x86 profiler",
                 SaveHookLauncher.EvaluateStructure(compatible with { IsX86 = false }, "AA", true) is
-                    { Reason: "target-not-found" });
+                    { Decision: HookDecision.RunWithoutHook, Reason: "unsupported-architecture" });
+            // 감사 갭: 대상 메서드가 있어도 64비트면 사유가 target-not-found가 아니라 아키텍처여야 한다.
+            h.Check("structure: 64-bit build with the target method reports architecture, not a missing method",
+                SaveHookLauncher.EvaluateStructure(
+                    compatible with { IsX86 = false, TargetCalls = ["IsEducationProduct", "GetUniqueHwpxPath"] },
+                    "AA", true) is { Decision: HookDecision.RunWithoutHook, Reason: "unsupported-architecture" } &&
+                SaveHookLauncher.DescribePlan(new LaunchPlan("hwp", false, "unsupported-architecture", null,
+                    SaveHookLauncher.ProfilerClsid, null, SaveHookLauncher.DefaultExpectedSha256,
+                    new Dictionary<string, string>())).Contains("64비트"));
 
             const int pid = 77;
             string line = $"2026-11-27 10:00:00.000 [pid {pid}] ReJITState: token=0x06000250 state=";

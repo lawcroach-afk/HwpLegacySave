@@ -282,6 +282,12 @@ public static class SaveHookLauncher
         {
             return new(HookDecision.RunWithoutHook, "native-build-unsupported", actual);
         }
+        if (!build.IsX86)
+        {
+            // x64 등 64비트 managed 빌드: 대상 메서드가 있어도 x86 프로파일러를 쓸 수 없다.
+            // target-not-found로 뭉뚱그리면 사용자가 엉뚱한 방향(재설치 등)으로 대응한다.
+            return new(HookDecision.RunWithoutHook, "unsupported-architecture", actual);
+        }
         if (!build.HasTargetMethod)
         {
             return new(HookDecision.RunWithoutHook, "target-not-found", actual);
@@ -311,6 +317,7 @@ public static class SaveHookLauncher
             "compatible-signature" => $"{label} · 검증되지 않은 빌드(실험) · 저장 형식 변환 코드 구조 일치",
             "compatible-needs-opt-in" => $"{label} · 검증되지 않은 빌드입니다. 구조가 같아 아래 '검증되지 않은 한글 버전에도 시도'를 켜면 적용할 수 있습니다.",
             "native-build-unsupported" => $"{label} · 이 버전의 Hwp.exe는 .NET 기반이 아니어서 이 방식으로 바꿀 수 없습니다. OFF로 일반 실행하세요.",
+            "unsupported-architecture" => $"{label} · 64비트 빌드라서 32비트(x86) 프로파일러로 바꿀 수 없습니다. OFF로 일반 실행하세요.",
             "target-not-found" => $"{label} · 저장 형식 변환 코드를 찾지 못해 지원하지 않습니다. OFF로 일반 실행하세요.",
             "target-semantics-differ" => $"{label} · 저장 형식 변환 코드의 동작이 검증 빌드와 달라 적용하지 않습니다. OFF로 일반 실행하세요.",
             "profiler-missing" => "프로파일러 DLL이 없습니다. OFF로 바꾸면 일반 실행할 수 있습니다.",
